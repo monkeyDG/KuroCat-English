@@ -10,7 +10,7 @@ if %ERRORLEVEL%==0 (
     if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
     cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 ^
        /W3 src\main.cpp resource.res /Fe:KuroCat.exe ^
-       /link /SUBSYSTEM:WINDOWS,6.01 /MANIFEST:EMBED /MANIFESTINPUT:app.manifest ^
+       /link /SUBSYSTEM:WINDOWS,6.01 /MANIFEST:NO ^
        user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib wtsapi32.lib ole32.lib
     if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
     del /q main.obj resource.res 2>nul
