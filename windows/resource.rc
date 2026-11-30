@@ -1,5 +1,7 @@
 #include <winver.h>
 
+1 24 "app.manifest"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 1,5,2,0
  PRODUCTVERSION 1,5,2,0
@@ -18,7 +20,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "KuroCat Open Source Project\0"
-            VALUE "FileDescription", "KuroCat Desktop Keyboard Pet\0"
+            VALUE "FileDescription", "KuroCat Desktop Keyboard Pet (English, offline build)\0"
             VALUE "FileVersion", "1.5.2.0\0"
             VALUE "InternalName", "KuroCat\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 chanke17 (MIT License)\0"

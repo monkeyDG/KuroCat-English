@@ -13,6 +13,7 @@
 #include <string>
 #include "CatPhysics.hpp"
 #include "TabbyCoat.hpp"
+#include "SeasonalOutfits.hpp"
 #include "../../shared/CoatPatterns.hpp"
 #include "../../shared/SkinSpec.hpp"
 #include "../../shared/KeyboardSkinSpec.hpp"
@@ -43,12 +44,12 @@ inline const SkinSpec& builtInSkin(CatCoatTheme coat) {
         };
         std::vector<SkinSpec> v(6);
         SkinSpec& k = v[0];
-        k.id = "builtin:0"; k.name = "经典小黑猫"; k.builtIn = true;
+        k.id = "builtin:0"; k.name = "Classic Black Cat"; k.builtIn = true;
         k.palette.body = k.palette.legs = k.palette.paws = k.palette.earOuter = k.palette.tail = black;
         k.palette.whiskers = c8(224, 230, 235, 174); k.palette.crease = c8(209, 235, 227, 194);
 
         SkinSpec& s = v[1];
-        s.id = "builtin:1"; s.name = "挖煤暹罗猫"; s.builtIn = true; s.shape.build = SkinBuild::Sleek;
+        s.id = "builtin:1"; s.name = "Siamese Cat"; s.builtIn = true; s.shape.build = SkinBuild::Sleek;
         const SkinColor point = c8(53, 38, 31);
         s.palette.body = c8(246, 239, 228);
         s.palette.bodyShade = c8(234, 219, 200);
@@ -62,7 +63,7 @@ inline const SkinSpec& builtInSkin(CatCoatTheme coat) {
         s.palette.mouth = c8(199, 168, 143, 140);
 
         SkinSpec& h = v[2];
-        h.id = "builtin:2"; h.name = "美短（银虎斑加白）"; h.builtIn = true;
+        h.id = "builtin:2"; h.name = "Silver Tabby Shorthair"; h.builtIn = true;
         h.palette.body = h.palette.earOuter = h.palette.tail = c8(0xC2, 0xC5, 0xC1);
         h.palette.belly = h.palette.paws = h.palette.legs = milk;
         h.palette.stripes = c8(0x55, 0x59, 0x5A);
@@ -72,7 +73,7 @@ inline const SkinSpec& builtInSkin(CatCoatTheme coat) {
         for (auto& m : tailRings(0x55, 0x59, 0x5A)) h.marks.push_back(m);
 
         SkinSpec& o = v[3];
-        o.id = "builtin:3"; o.name = "橘白猫"; o.builtIn = true;
+        o.id = "builtin:3"; o.name = "Orange & White Cat"; o.builtIn = true;
         o.palette.body = milk;
         o.palette.earOuter = o.palette.tail = c8(0xD8, 0xAA, 0x73);
         o.palette.belly = o.palette.paws = o.palette.legs = milk;
@@ -83,7 +84,7 @@ inline const SkinSpec& builtInSkin(CatCoatTheme coat) {
         for (auto& m : tailRings(0xA5, 0x75, 0x43)) o.marks.push_back(m);
 
         SkinSpec& d = v[4];
-        d.id = "builtin:4"; d.name = "呆猫"; d.builtIn = true;
+        d.id = "builtin:4"; d.name = "Dazed Cat"; d.builtIn = true;
         d.palette.body = c8(0x4E, 0x57, 0x92);
         d.palette.legs = c8(0xE3, 0xC9, 0x9F);
         d.palette.paws = c8(0xFF, 0xF1, 0xCD);
@@ -92,7 +93,7 @@ inline const SkinSpec& builtInSkin(CatCoatTheme coat) {
         d.palette.whiskers = c8(0x8D, 0x81, 0x70, 174); d.palette.crease = c8(0x7C, 0x86, 0xBC, 155);
 
         SkinSpec& t = v[5];
-        t.id = "builtin:5"; t.name = "狸花猫"; t.builtIn = true;
+        t.id = "builtin:5"; t.name = "Tabby Cat"; t.builtIn = true;
         t.palette.body = c8(202, 180, 149);
         t.palette.legs = c8(174, 152, 123);
         t.palette.paws = c8(239, 231, 213);
@@ -318,6 +319,7 @@ public:
     static void draw(Gdiplus::Graphics& g, const CatPhysics& physics, const CatSettings& settings, const SkinSpec& skin, const KeyboardSkinSpec& kbSkin) {
         using namespace Gdiplus;
         whiteOutlineEnabled() = settings.whiteOutline;
+        currentOutfit() = settings.activeOutfit;
         g.SetSmoothingMode(SmoothingModeHighQuality);
         g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
         g.SetCompositingQuality(CompositingQualityHighQuality);
@@ -435,6 +437,8 @@ public:
                 drawHindFoot(g, seatX, seatY, physics, skin, true);
             }
             drawFrontPaws(g, seatX, seatY, breath, physics, skin, true);
+            drawOutfitHat(g, headCenter, physics, skin, true);
+            drawOutfitNeck(g, seatX, seatY, headCenter, physics, skin, true);
         }
         // 3. Tail (behind body unless 4-key tail typing or curled up asleep)
         if (!tailInFront) {
@@ -468,6 +472,8 @@ public:
             drawDecorations(g, seatX, seatY, headCenter, physics, skin, nullptr, nullptr, anchorBit(SkinAnchorPoint::Neck));
         }
 
+        drawOutfitNeck(g, seatX, seatY, headCenter, physics, skin);
+
         // 8. 2.5D Eyes & Whiskers (+ optional nose/mouth, yawn, angry vein)
         drawHeadFeatures(g, headCenter, physics, settings.eyeTheme, skin, 0.0f, 0.0f, settings.overrideSkinIris);
 
@@ -481,6 +487,7 @@ public:
         if (physics.musicIntensity > 0.01f) {
             drawMusicHeadphones(g, headCenter, physics, settings.eyeTheme, skin);
         }
+        drawOutfitHat(g, headCenter, physics, skin); // over the headphone band, so both can be worn
 
         if (tailInFront) {
             drawTail(g, seatX, seatY, physics, skin);
@@ -2908,6 +2915,47 @@ private:
                 g.DrawPath(&pen, &wp);
             }
         }
+    }
+
+    // MARK: - Seasonal outfits
+
+    static int& currentOutfit() {
+        static thread_local int id = 0;
+        return id;
+    }
+    /// Hat / headband: follows head turn, pitch, tilt and head size like the ears do.
+    static void drawOutfitHat(Gdiplus::Graphics& g, Pt head, const CatPhysics& physics, const SkinSpec& skin, bool outline = false) {
+        int id = currentOutfit();
+        if (id <= 0) return;
+        float yaw = physics.headYaw.value * 0.50f, pitch = physics.headPitch.value * 0.36f, hs = skin.shape.headScale;
+        float c = std::cos(physics.headTilt.value), s = std::sin(physics.headTilt.value);
+        outfits::Brush2 b{ g, [=](outfits::V v, float z) {
+            constexpr float k = 1.14f; // a touch oversized, so it still reads when the pet is scaled down
+            Pt q = projectHead3D(v.x * k, -28.0f + (v.y + 28.0f) * k, z, yaw, pitch);
+            return Gdiplus::PointF(head.x + (q.x * c - q.y * s) * hs, head.y + (q.x * s + q.y * c) * hs);
+        }, outline };
+        outfits::drawHat(b, id, physics.time);
+    }
+    /// Scarf / bow / collar: hangs just under the chin and leans with the body.
+    static void drawOutfitNeck(Gdiplus::Graphics& g, float seatX, float seatY, Pt head, const CatPhysics& physics, const SkinSpec& skin,
+                               bool outline = false, const Pt* neckOverride = nullptr) {
+        int id = currentOutfit();
+        if (id <= 0) return;
+        Pt at; float rot = physics.headTilt.value * 0.35f;
+        if (neckOverride) at = *neckOverride;
+        else {
+            // Midway between the chin and the body's own neck point, so it never slides over the face.
+            Gdiplus::PointF n = bodyPoint({ 0.0f, -64.0f }, skin, seatX, seatY, physics);
+            float chin = head.y + 36.0f * skin.shape.headScale;
+            at = { head.x * 0.55f + n.X * 0.45f, std::max(chin, std::min(n.Y, chin + 6.0f)) - 1.5f };
+            rot += physics.bodyTilt.value * 0.65f;
+        }
+        float c = std::cos(rot), s = std::sin(rot), w = skin.shape.bodyWidth, shift = physics.headYaw.value * 2.0f;
+        outfits::Brush2 b{ g, [=](outfits::V v, float) {
+            float x = v.x * w + shift;
+            return Gdiplus::PointF(at.x + x * c - v.y * s, at.y + x * s + v.y * c);
+        }, outline };
+        outfits::drawNeck(b, id, physics.time);
     }
 
     // MARK: - Decorations (anchored PNG stickers)
@@ -7138,6 +7186,11 @@ private:
                 Pt dragNeck = { headCenter.x + hipLagX * 0.08f, headCenter.y + 36.0f * hs };
                 drawDecorations(lg, rumpCenterX, torsoBottomY, headCenter, physics, skin, &dragNeck, &tailTip,
                                 anchorBit(SkinAnchorPoint::HeadTop) | anchorBit(SkinAnchorPoint::Face) | anchorBit(SkinAnchorPoint::Neck));
+            }
+            {
+                Pt outfitNeck = { headCenter.x + hipLagX * 0.08f, headCenter.y + 36.0f * hs };
+                drawOutfitNeck(lg, rumpCenterX, torsoBottomY, headCenter, physics, skin, false, &outfitNeck);
+                drawOutfitHat(lg, headCenter, physics, skin);
             }
             lg.Restore(pState);
         });

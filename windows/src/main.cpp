@@ -13,7 +13,6 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
 // MSVC's GDI+ headers call unqualified min()/max() inside inline helpers; NOMINMAX
 // removes the macros, so the std overloads must be visible before <gdiplus.h>.
 #include <algorithm>
@@ -25,6 +24,16 @@ using std::max;
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <endpointvolume.h>
+#ifdef __MINGW32__
+MIDL_INTERFACE("C02216F6-8C67-4B5B-9D00-D008E73E0064")
+IAudioMeterInformation : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMeteringChannelCount(UINT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetChannelsPeakValues(UINT32, float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE QueryHardwareSupport(DWORD*) = 0;
+};
+__CRT_UUID_DECL(IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64)
+#endif
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -55,7 +64,6 @@ using std::max;
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "wtsapi32.lib")
 
 namespace {
@@ -65,8 +73,7 @@ constexpr const wchar_t* VERSION_PROP = L"KuroCatVersion"; // set on the tray ow
 constexpr const wchar_t* TRAY_OWNER_CLASS = L"KuroCatTrayOwnerClass";
 constexpr const wchar_t* OVERLAY_CLASS = L"KuroCatOverlayWindowClass";
 constexpr double FRAME_INTERVAL = 1.0 / 60.0;
-constexpr const wchar_t* UPDATE_PAGE_URL = L"https://kurocat-download.app.workbuddy.host/?sharecode=JVAABIVZ7L";
-constexpr const wchar_t* UPDATE_WIN_EXE_PATH = L"/downloads/KuroCat-Windows-x64.exe?sharecode=JVAABIVZ7L";
+constexpr const wchar_t* UPDATE_PAGE_URL = L"https://github.com/monkeyDG/KuroCat-English/releases";
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 3;
@@ -142,7 +149,8 @@ enum MenuCmd : UINT {
     CMD_KB_SELECT_BASE = 6000,    // + index into AppState::kbLibrary.skins
     CMD_KB_DELETE_BASE = 7000,
     CMD_SKIN_RENAME_BASE = 8000,
-    CMD_SKIN_RANGE = 900
+    CMD_SKIN_RANGE = 900,
+    CMD_OUTFIT_BASE = 9000        // + saved outfit choice
 };
 constexpr const wchar_t* DRESSING_ROOM_CLASS = L"KuroCatDressingRoomClass";
 constexpr const wchar_t* SETTINGS_WINDOW_CLASS = L"KuroCatSettingsWindowClass";
@@ -185,6 +193,7 @@ struct RenderedPoseSnapshot {
     bool showKeyOverlay = false;
     bool showStats = false;
     bool isEnglish = false;
+    int outfit = 0;
     bool isMusicPlaying = false;
     bool foregroundBlocksKeys = false;
     bool leftMouseDown = false;
@@ -206,7 +215,7 @@ struct RenderedPoseSnapshot {
                tabletMode == o.tabletMode && obsCaptureMode == o.obsCaptureMode &&
                flipHorizontal == o.flipHorizontal && rotationDeg10 == o.rotationDeg10 &&
                isEditMode == o.isEditMode && showKeyOverlay == o.showKeyOverlay &&
-               showStats == o.showStats && isEnglish == o.isEnglish &&
+               showStats == o.showStats && isEnglish == o.isEnglish && outfit == o.outfit &&
                isMusicPlaying == o.isMusicPlaying && foregroundBlocksKeys == o.foregroundBlocksKeys &&
                leftMouseDown == o.leftMouseDown && rightMouseDown == o.rightMouseDown &&
                activeKeyCount == o.activeKeyCount && activeKeyHash == o.activeKeyHash &&
@@ -560,88 +569,6 @@ std::wstring currentExePath() {
     return std::wstring(buf, len);
 }
 
-std::string extractVersionFromHtml(const std::string& html) {
-    auto parseVerAt = [&](size_t pos) -> std::string {
-        if (pos >= html.size() || (html[pos] != 'v' && html[pos] != 'V')) return "";
-        size_t i = pos + 1;
-        int dots = 0;
-        std::string ver = "v";
-        while (i < html.size()) {
-            char c = html[i];
-            if (c >= '0' && c <= '9') {
-                ver.push_back(c);
-            } else if (c == '.') {
-                dots++;
-                ver.push_back(c);
-            } else {
-                break;
-            }
-            i++;
-        }
-        return (dots >= 2 && ver.size() > 5) ? ver : "";
-    };
-
-    const char* marker = "\xE5\xB7\xB2\xE5\x8F\x91\xE5\xB8\x83"; // "已发布" in UTF-8
-    size_t mPos = html.find(marker);
-    if (mPos != std::string::npos) {
-        size_t searchStart = (mPos > 32) ? (mPos - 32) : 0;
-        for (size_t i = mPos; i > searchStart; --i) {
-            if (html[i - 1] == 'v' || html[i - 1] == 'V') {
-                std::string v = parseVerAt(i - 1);
-                if (!v.empty()) return v;
-            }
-        }
-    }
-
-    const char* verPrefix = "\xE7\x89\x88\xE6\x9C\xAC "; // "版本 " in UTF-8
-    size_t vPos = html.find(verPrefix);
-    if (vPos != std::string::npos) {
-        std::string v = parseVerAt(vPos + 7);
-        if (!v.empty()) return v;
-    }
-    return "";
-}
-
-std::string fetchWorkBuddyPath(HINTERNET hConnect, LPCWSTR path) {
-    std::string body;
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (hRequest) {
-        if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(hRequest, nullptr)) {
-            DWORD statusCode = 0, statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-            if (statusCode >= 200 && statusCode < 300) {
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                    std::vector<char> buf(avail);
-                    DWORD readBytes = 0;
-                    if (WinHttpReadData(hRequest, buf.data(), avail, &readBytes) && readBytes > 0) {
-                        body.append(buf.data(), readBytes);
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        WinHttpCloseHandle(hRequest);
-    }
-    return body;
-}
-
-HINTERNET openWinHttpSession(const std::wstring& ua) {
-    // Windows 8.1+ supports AUTOMATIC_PROXY; Windows 7 requires DEFAULT_PROXY.
-    HINTERNET hSession = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        hSession = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (hSession) {
-        // Enable TLS 1.2 explicitly for Windows 7 SP1 (KB3140245) compatibility
-        DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
-    }
-    return hSession;
-}
-
 void enableBestDpiAwareness() {
     // 1. Windows 10 1703+: Per-Monitor V2 DPI Awareness (dynamically loaded so Win7/8 won't fail to launch)
     if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
@@ -667,152 +594,10 @@ void enableBestDpiAwareness() {
     }
 }
 
-struct UpdateCheckThreadParams {
-    HWND notifyHwnd;
-    bool manual;
-    int delayMs;
-};
+// [English offline build] update check / download / self-replace code removed.
 
-DWORD WINAPI updateCheckThreadProc(LPVOID param) {
-    auto* p = static_cast<UpdateCheckThreadParams*>(param);
-    HWND notifyHwnd = p->notifyHwnd;
-    bool manual = p->manual;
-    int delayMs = p->delayMs;
-    delete p;
-
-    if (delayMs > 0) Sleep((DWORD)delayMs);
-    auto* res = new UpdateCheckResult();
-    res->manual = manual;
-
-    std::wstring ua = std::wstring(L"KuroCat/") + APP_VERSION;
-    HINTERNET hSession = openWinHttpSession(ua);
-    if (hSession) {
-        WinHttpSetTimeouts(hSession, 8000, 8000, 8000, 8000);
-        HINTERNET hConnect = WinHttpConnect(hSession, L"kurocat-download.app.workbuddy.host", INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (hConnect) {
-            std::string body = fetchWorkBuddyPath(hConnect, L"/version.json?sharecode=JVAABIVZ7L");
-            std::string tag = extractJsonStringField(body, "tag_name");
-            std::string url = extractJsonStringField(body, "html_url");
-
-            if (tag.empty()) {
-                std::string html = fetchWorkBuddyPath(hConnect, L"/?sharecode=JVAABIVZ7L");
-                tag = extractVersionFromHtml(html);
-            }
-
-            if (!tag.empty()) {
-                res->ok = true;
-                res->latestTag = utf8ToWide(tag);
-                res->releaseUrl = url.empty() ? UPDATE_PAGE_URL : utf8ToWide(url);
-                res->hasUpdate = isSemVerNewer(res->latestTag, APP_VERSION);
-            }
-            WinHttpCloseHandle(hConnect);
-        }
-        WinHttpCloseHandle(hSession);
-    }
-
-    if (!PostMessageW(notifyHwnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(res))) {
-        delete res;
-    }
-    return 0;
-}
-
-bool startAsyncUpdateCheck(HWND notifyHwnd, bool manual, int delayMs = 0) {
-    auto* params = new UpdateCheckThreadParams{ notifyHwnd, manual, delayMs };
-    HANDLE hThread = CreateThread(nullptr, 0, updateCheckThreadProc, params, 0, nullptr);
-    if (hThread) {
-        CloseHandle(hThread);
-        return true;
-    }
-    delete params;
-    return false;
-}
-
-bool launchProcessArgs(const std::wstring& exePath, const std::wstring& args) {
-    std::wstring cmdLine = L"\"" + exePath + L"\"";
-    if (!args.empty()) {
-        cmdLine += L" ";
-        cmdLine += args;
-    }
-    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-    cmdBuf.push_back(L'\0');
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    BOOL ok = CreateProcessW(
-        exePath.c_str(),
-        cmdBuf.data(),
-        nullptr, nullptr, FALSE,
-        0, nullptr, nullptr,
-        &si, &pi
-    );
-    if (ok) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
-    }
-    return false;
-}
-
-DWORD WINAPI updateDownloadThreadProc(LPVOID param) {
-    HWND notifyHwnd = reinterpret_cast<HWND>(param);
-    auto* res = new UpdateDownloadResult();
-    std::string exeBytes;
-
-    std::wstring ua = std::wstring(L"KuroCat/") + APP_VERSION;
-    HINTERNET hSession = openWinHttpSession(ua);
-    if (hSession) {
-        WinHttpSetTimeouts(hSession, 10000, 10000, 30000, 60000);
-        HINTERNET hConnect = WinHttpConnect(hSession, L"kurocat-download.app.workbuddy.host", INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (hConnect) {
-            exeBytes = fetchWorkBuddyPath(hConnect, UPDATE_WIN_EXE_PATH);
-            WinHttpCloseHandle(hConnect);
-        }
-        WinHttpCloseHandle(hSession);
-    }
-
-    if (exeBytes.size() > 50000 && exeBytes[0] == 'M' && exeBytes[1] == 'Z') {
-        wchar_t curExe[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, curExe, MAX_PATH);
-        wchar_t tempDir[MAX_PATH] = {};
-        GetTempPathW(MAX_PATH, tempDir);
-
-        std::wstring curExeStr(curExe);
-        std::wstring newExePath = (curExeStr.size() > 4 && _wcsicmp(curExeStr.c_str() + curExeStr.size() - 4, L".exe") == 0)
-            ? curExeStr.substr(0, curExeStr.size() - 4) + L".update.exe"
-            : curExeStr + L".update.exe";
-        HANDLE hNew = CreateFileW(newExePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hNew == INVALID_HANDLE_VALUE) {
-            newExePath = std::wstring(tempDir) + L"KuroCat_update.exe";
-            hNew = CreateFileW(newExePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        }
-        if (hNew != INVALID_HANDLE_VALUE) {
-            DWORD written = 0;
-            BOOL okWrite = WriteFile(hNew, exeBytes.data(), (DWORD)exeBytes.size(), &written, nullptr);
-            CloseHandle(hNew);
-            if (okWrite && written == (DWORD)exeBytes.size()) {
-                res->ok = true;
-                res->newExePath = newExePath;
-                res->targetExePath = curExeStr;
-            }
-        }
-    }
-
-    if (!PostMessageW(notifyHwnd, WM_UPDATE_DOWNLOAD_DONE, 0, reinterpret_cast<LPARAM>(res))) {
-        delete res;
-    }
-    return 0;
-}
-
-void startInAppUpdate(AppState& app) {
-    if (app.isUpdating || !app.menuOwnerHwnd) return;
-    app.isUpdating = true;
-    HANDLE hThread = CreateThread(nullptr, 0, updateDownloadThreadProc, app.menuOwnerHwnd, 0, nullptr);
-    if (hThread) {
-        CloseHandle(hThread);
-    } else {
-        app.isUpdating = false;
-    }
-}
+void startInAppUpdate(AppState&) {}
+bool startAsyncUpdateCheck(HWND, bool, int = 0) { return false; }
 
 void registerTrayIcon(AppState& app) {
     if (!app.trayIcon) app.trayIcon = createCatTrayIcon();
@@ -823,7 +608,7 @@ void registerTrayIcon(AppState& app) {
     app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAYICON;
     app.nid.hIcon = app.trayIcon;
-    wcscpy_s(app.nid.szTip, L"KuroCat \u9ED1\u732B\u952E\u76D8\u684C\u5BA0 (\u53F3\u952E/\u5DE6\u952E\u6253\u5F00\u83DC\u5355)");
+    wcscpy_s(app.nid.szTip, L"KuroCat Desktop Keyboard Pet (click for menu)");
     Shell_NotifyIconW(NIM_ADD, &app.nid);
 }
 
@@ -1115,10 +900,26 @@ static bool isSystemAudioPlaying() {
 }
 
 /// Twice per second: watchdog, fullscreen auto-hide, topmost re-assert, and UIPI detection.
+/// Resolves the saved outfit choice (or today's date) to what the cat should wear right now.
+void applyOutfit(AppState& app) {
+    outfits::useCountry(app.settings.country);
+    int id = outfits::resolve(app.settings.outfit);
+    if (id != app.settings.activeOutfit) {
+        app.settings.activeOutfit = id;
+        app.forceRedraw = true;
+    }
+}
+
+std::wstring outfitChoiceLabel(int choice) {
+    if (choice <= 0) return std::wstring(L"Auto: ") + outfits::name(outfits::today());
+    return outfits::name(choice - 1);
+}
+
 void housekeeping(AppState& app) {
     double now = nowSeconds();
     if (now < app.nextHousekeepingTime) return;
     app.nextHousekeepingTime = now + 0.5;
+    applyOutfit(app);
     if (!app.hwnd) return;
 
     // Read background WASAPI polling result without blocking the UI thread
@@ -1192,8 +993,8 @@ void housekeeping(AppState& app) {
             if (!app.warnedElevatedForeground && (fullscreenFg || (now - app.blockedForegroundSince >= 1.0))) {
                 app.warnedElevatedForeground = true;
                 showTrayBalloon(app,
-                    L"KuroCat 听不到当前窗口的键盘",
-                    L"当前软件（如 WPS / 游戏）以管理员权限运行，Windows 会拦截它的键盘输入。右键小猫或托盘图标 →「以管理员身份重新启动」即可恢复。");
+                    L"KuroCat can't hear the keyboard in this window",
+                    L"The current app is running as administrator, so Windows blocks its key input. Right-click the cat or tray icon and choose \"Restart as Administrator\" to fix this.");
             }
         } else {
             app.blockedForegroundSince = 0.0;
@@ -1306,10 +1107,10 @@ bool importSkinFile(AppState& app, const std::wstring& path) {
     if (!app.skins.importFile(path, id, error)) {
         // With 换装间 open the red status line explains it in place; a dialog is only for drops onto the cat.
         if (app.dressingRoom) {
-            setDressingStatus(app, L"没能导入「" + base + L"」：" + utf8ToWide(error), 2);
+            setDressingStatus(app, L"Could not import \"" + base + L"\": " + utf8ToWide(error), 2);
         } else {
-            std::wstring msg = L"「" + base + L"」：" + utf8ToWide(error);
-            MessageBoxW(app.menuOwnerHwnd, msg.c_str(), L"无法导入这个皮肤", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            std::wstring msg = L"\"" + base + L"\": " + utf8ToWide(error);
+            MessageBoxW(app.menuOwnerHwnd, msg.c_str(), L"Failed to Import Skin", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
         }
         return false;
     }
@@ -1317,15 +1118,15 @@ bool importSkinFile(AppState& app, const std::wstring& path) {
     app.settings.customSkin = id;
     app.settings.saveToRegistry();
     const SkinSpec* s = app.skins.find(id);
-    std::wstring msg = L"✓ 已换上「" + (s ? utf8ToWide(s->name) : std::wstring(L"新皮肤")) + L"」";
-    if (s && !s->author.empty()) msg += L"（作者：" + utf8ToWide(s->author) + L"）";
+    std::wstring msg = L"✓ Now wearing \"" + (s ? utf8ToWide(s->name) : std::wstring(L"New skin")) + L"\"";
+    if (s && !s->author.empty()) msg += L" (by " + utf8ToWide(s->author) + L")";
     if (s) {
         int dup = 0;
         for (const auto& item : app.skins.skins) if (item.name == s->name) ++dup;
-        if (dup > 1) msg += L" · 存在同名皮肤，已附加短编号区分";
+        if (dup > 1) msg += L" · Another skin has this name, so a short ID was added";
     }
     setDressingStatus(app, msg, 1);
-    if (!app.dressingRoom) showTrayBalloon(app, L"KuroCat 换装间", msg.c_str());
+    if (!app.dressingRoom) showTrayBalloon(app, L"KuroCat Wardrobe", msg.c_str());
     return true;
 }
 
@@ -1335,11 +1136,11 @@ bool importKeyboardSkinFile(AppState& app, const std::wstring& path) {
     std::wstring base = path.substr(slash == std::wstring::npos ? 0 : slash + 1);
     if (!app.kbLibrary.importFile(path, id, error)) {
         if (app.dressingRoom) {
-            setDressingStatus(app, L"没能导入键盘皮肤「" + base + L"」：" + utf8ToWide(error), 2);
+            setDressingStatus(app, L"Could not import keyboard skin \"" + base + L"\": " + utf8ToWide(error), 2);
         } else {
-            std::wstring msg = L"「" + base + L"」：" + utf8ToWide(error);
+            std::wstring msg = L"\"" + base + L"\": " + utf8ToWide(error);
             MessageBoxW(app.menuOwnerHwnd, msg.c_str(),
-                        app.settings.isEnglish ? L"Failed to Import Keyboard Skin" : L"无法导入这个键盘皮肤",
+                        app.settings.isEnglish ? L"Failed to Import Keyboard Skin" : L"Failed to Import Keyboard Skin",
                         MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
         }
         return false;
@@ -1347,10 +1148,10 @@ bool importKeyboardSkinFile(AppState& app, const std::wstring& path) {
     app.settings.customKeyboard = id;
     app.settings.saveToRegistry();
     const KeyboardSkinSpec* kb = app.kbLibrary.find(id);
-    std::wstring msg = L"✓ 已换上键盘皮肤「" + (kb ? utf8ToWide(kb->name) : std::wstring(L"新键盘")) + L"」";
-    if (kb && !kb->author.empty()) msg += L"（作者：" + utf8ToWide(kb->author) + L"）";
+    std::wstring msg = L"✓ Now using keyboard skin \"" + (kb ? utf8ToWide(kb->name) : std::wstring(L"New keyboard")) + L"\"";
+    if (kb && !kb->author.empty()) msg += L" (by " + utf8ToWide(kb->author) + L")";
     setDressingStatus(app, msg, 1);
-    if (!app.dressingRoom) showTrayBalloon(app, L"KuroCat 键盘皮肤", msg.c_str());
+    if (!app.dressingRoom) showTrayBalloon(app, L"KuroCat Keyboard Skins", msg.c_str());
     return true;
 }
 
@@ -1388,17 +1189,17 @@ void chooseSkinFile(AppState& app) {
     auto getOpen = dlg ? (GetOpenFileNameFn)(void*)GetProcAddress(dlg, "GetOpenFileNameW") : nullptr;
     if (!getOpen) {
         if (dlg) FreeLibrary(dlg);
-        MessageBoxW(app.dressingRoom, L"无法打开文件选择框，请直接把 .kurocat 文件拖进来。", L"KuroCat 换装间", MB_OK | MB_ICONWARNING);
+        MessageBoxW(app.dressingRoom, L"Unable to open the file dialog. Please drag a .kurocat file in here instead.", L"KuroCat Wardrobe", MB_OK | MB_ICONWARNING);
         return;
     }
     wchar_t file[MAX_PATH * 4] = {0};
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = app.dressingRoom;
-    ofn.lpstrFilter = L"KuroCat 皮肤 (*.kurocat)\0*.kurocat\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"KuroCat Skins (*.kurocat)\0*.kurocat\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = (DWORD)(sizeof(file) / sizeof(file[0]));
-    ofn.lpstrTitle = L"选择 .kurocat 皮肤文件";
+    ofn.lpstrTitle = L"Choose a .kurocat Skin File";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
     BOOL ok = getOpen(&ofn);
     FreeLibrary(dlg);
@@ -1416,7 +1217,7 @@ void chooseKeyboardSkinFile(AppState& app) {
         if (dlg) FreeLibrary(dlg);
         MessageBoxW(app.menuOwnerHwnd,
                     app.settings.isEnglish ? L"Unable to open file dialog. Please drag a .kurokb or .json file onto the cat."
-                                           : L"无法打开文件选择框，请直接把 .kurokb / .json 文件拖到小猫身上。",
+                                           : L"Unable to open file dialog. Please drag a .kurokb or .json file onto the cat.",
                     L"KuroCat", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return;
     }
@@ -1424,10 +1225,10 @@ void chooseKeyboardSkinFile(AppState& app) {
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = app.menuOwnerHwnd;
-    ofn.lpstrFilter = L"KuroCat \u952E\u76D8\u76AE\u80A4 (*.kurokb;*.json)\0*.kurokb;*.json\0\u6240\u6709\u6587\u4EF6 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"KuroCat Keyboard Skins (*.kurokb;*.json)\0*.kurokb;*.json\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = (DWORD)(sizeof(file) / sizeof(file[0]));
-    ofn.lpstrTitle = app.settings.isEnglish ? L"Choose Keyboard Skin (.kurokb / .json)" : L"\u9009\u62E9\u952E\u76D8\u76AE\u80A4\u6587\u4EF6 (.kurokb / .json)";
+    ofn.lpstrTitle = app.settings.isEnglish ? L"Choose Keyboard Skin (.kurokb / .json)" : L"Choose Keyboard Skin (.kurokb / .json)";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
     BOOL ok = getOpen(&ofn);
     FreeLibrary(dlg);
@@ -1445,7 +1246,7 @@ const Gdiplus::RectF buttonRect(147, 338, 150, 40);
 Gdiplus::FontFamily* family() {
     static Gdiplus::FontFamily* fam = nullptr;
     if (!fam) {
-        for (const wchar_t* name : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"Segoe UI"}) {
+        for (const wchar_t* name : {L"Segoe UI", L"Microsoft YaHei UI", L"Microsoft YaHei"}) {
             auto* f = new Gdiplus::FontFamily(name);
             if (f->GetLastStatus() == Gdiplus::Ok) { fam = f; break; }
             delete f;
@@ -1513,11 +1314,11 @@ void paint(AppState& app, HWND hwnd, HDC hdc) {
 
     const SkinSpec& skin = activeSkin(app);
     const Color ink(255, 59, 47, 42), brown(255, 90, 74, 64), muted(255, 168, 153, 141), orange(255, 232, 150, 78);
-    text(g, L"换装间", 21, FontStyleBold, ink, RectF(190, 22, 240, 30));
-    text(g, L"正在穿", 11.5f, FontStyleRegular, muted, RectF(191, 58, 230, 18));
+    text(g, L"Wardrobe", 21, FontStyleBold, ink, RectF(190, 22, 240, 30));
+    text(g, L"Now wearing", 11.5f, FontStyleRegular, muted, RectF(191, 58, 230, 18));
     text(g, utf8ToWide(skin.name), 15, FontStyleBold, brown, RectF(190, 74, 236, 22), StringAlignmentNear, true);
-    if (!skin.author.empty()) text(g, L"作者 " + utf8ToWide(skin.author), 11.5f, FontStyleRegular, muted, RectF(191, 97, 232, 18), StringAlignmentNear, true);
-    text(g, L"导入皮肤工坊做好的 .kurocat 文件，\n小猫会立刻换上新毛色。", 11.5f, FontStyleRegular, muted, RectF(191, 120, 236, 40));
+    if (!skin.author.empty()) text(g, L"By " + utf8ToWide(skin.author), 11.5f, FontStyleRegular, muted, RectF(191, 97, 232, 18), StringAlignmentNear, true);
+    text(g, L"Import a .kurocat file made in the Skin\nWorkshop and the cat wears it instantly.", 11.5f, FontStyleRegular, muted, RectF(191, 120, 236, 40));
 
     // Drop zone
     GraphicsPath zone; roundRect(zone, dropRect, 16);
@@ -1529,8 +1330,8 @@ void paint(AppState& app, HWND hwnd, HDC hdc) {
     g.DrawPath(&dash, &zone);
     float cx = dropRect.X + dropRect.Width / 2, cy = dropRect.Y + dropRect.Height / 2;
     paw(g, cx, cy - 26, Color(230, 232, 150, 78));
-    text(g, L"把 .kurocat 皮肤拖到这里", 15, FontStyleBold, brown, RectF(dropRect.X, cy + 2, dropRect.Width, 24), StringAlignmentCenter);
-    text(g, L"也可以直接拖到桌面上的小猫身上 · 点这里选择文件", 11.5f, FontStyleRegular, Color(255, 160, 143, 130),
+    text(g, L"Drop a .kurocat skin here", 15, FontStyleBold, brown, RectF(dropRect.X, cy + 2, dropRect.Width, 24), StringAlignmentCenter);
+    text(g, L"Or drop it on the desktop cat · Click here to choose a file", 11.5f, FontStyleRegular, Color(255, 160, 143, 130),
          RectF(dropRect.X, cy + 28, dropRect.Width, 20), StringAlignmentCenter);
 
     // Status + footer
@@ -1538,7 +1339,7 @@ void paint(AppState& app, HWND hwnd, HDC hdc) {
                       : app.dressingStatusKind == 2 ? Color(255, 194, 73, 59) : Color(255, 138, 123, 112);
     text(g, app.dressingStatusText, 12.5f, app.dressingStatusKind ? FontStyleBold : FontStyleRegular, statusColor,
          RectF(22, 390, 400, 42), StringAlignmentCenter);
-    text(g, (std::wstring(L"皮肤独立保存在 ") + SkinLibrary::dir() + L"（软件更新会自动保留）  ·  右键小猫 → 猫咪皮肤 可切换或备份").c_str(),
+    text(g, (std::wstring(L"Skins are saved in ") + SkinLibrary::dir() + L"  ·  Right-click the cat → Cat Skin to switch").c_str(),
          10.0f, FontStyleRegular, Color(255, 179, 166, 155), RectF(18, 434, 408, 34), StringAlignmentCenter);
     (void)orange;
 
@@ -1562,7 +1363,7 @@ void paintButton(AppState& app, const DRAWITEMSTRUCT* di) {
     Font font(family(), 14.5f * k, FontStyleBold, UnitPixel);
     SolidBrush white(Color(255, 255, 255, 255));
     StringFormat fmt; fmt.SetAlignment(StringAlignmentCenter); fmt.SetLineAlignment(StringAlignmentCenter);
-    g.DrawString(L"选择文件…", -1, &font, RectF(0, 0, (REAL)w, (REAL)h), &fmt, &white);
+    g.DrawString(L"Choose File…", -1, &font, RectF(0, 0, (REAL)w, (REAL)h), &fmt, &white);
     if (di->itemState & ODS_FOCUS) {
         Pen ring(Color(120, 232, 150, 78), 2.0f);
         g.DrawPath(&ring, &pill);
@@ -1652,16 +1453,16 @@ void showDressingRoom(AppState& app) {
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
     int posX = std::max((int)work.left, (int)(work.left + work.right - w) / 2);
     int posY = std::max((int)work.top, (int)(work.top + work.bottom - h) / 2);
-    HWND win = CreateWindowExW(exStyle, DRESSING_ROOM_CLASS, L"换装间", style,
+    HWND win = CreateWindowExW(exStyle, DRESSING_ROOM_CLASS, L"Wardrobe", style,
         posX, posY, w, h, nullptr, nullptr, inst, nullptr);
     if (!win) return;
     app.dressingRoom = win;
     allowDropsWhenElevated(win);
     DragAcceptFiles(win, TRUE);
     const Gdiplus::RectF& b = dressing::buttonRect;
-    CreateWindowExW(0, L"BUTTON", L"选择文件…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    CreateWindowExW(0, L"BUTTON", L"Choose File…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                     px(b.X), px(b.Y), px(b.Width), px(b.Height), win, (HMENU)(INT_PTR)IDC_DRESSING_CHOOSE, inst, nullptr);
-    setDressingStatus(app, L"支持拖入多个文件；坏掉的文件会告诉你哪里不对。", 0);
+    setDressingStatus(app, L"You can drop several files; broken ones will tell you what is wrong.", 0);
     ShowWindow(win, SW_SHOWNORMAL);
     SetForegroundWindow(win);
 }
@@ -1736,7 +1537,7 @@ bool promptRenameSkin(AppState& app, const std::string& id) {
     HWND dlg = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
         clsName,
-        en ? L"Rename Skin" : L"重命名皮肤",
+        en ? L"Rename Skin" : L"Rename Skin",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         sx, sy, w, h,
         app.settingsWnd ? app.settingsWnd : app.menuOwnerHwnd,
@@ -1746,13 +1547,13 @@ bool promptRenameSkin(AppState& app, const std::string& id) {
 
     HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     HWND lbl = CreateWindowExW(0, L"STATIC",
-        en ? L"Enter a new skin name (max 40 chars):" : L"请输入新的皮肤名称（最多 40 字）：",
+        en ? L"Enter a new skin name (max 40 chars):" : L"Enter a new skin name (max 40 chars):",
         WS_CHILD | WS_VISIBLE, 18, 16, 316, 20, dlg, nullptr, inst, nullptr);
     st.editHwnd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", st.value.c_str(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 18, 42, 316, 24, dlg, (HMENU)1001, inst, nullptr);
-    HWND okBtn = CreateWindowExW(0, L"BUTTON", en ? L"Save" : L"保存",
+    HWND okBtn = CreateWindowExW(0, L"BUTTON", en ? L"Save" : L"Save",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 174, 80, 76, 26, dlg, (HMENU)IDOK, inst, nullptr);
-    HWND cancelBtn = CreateWindowExW(0, L"BUTTON", en ? L"Cancel" : L"取消",
+    HWND cancelBtn = CreateWindowExW(0, L"BUTTON", en ? L"Cancel" : L"Cancel",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 258, 80, 76, 26, dlg, (HMENU)IDCANCEL, inst, nullptr);
     for (HWND c : {lbl, st.editHwnd, okBtn, cancelBtn}) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(st.editHwnd, EM_SETLIMITTEXT, 40, 0);
@@ -1781,7 +1582,7 @@ bool promptRenameSkin(AppState& app, const std::string& id) {
     std::string newId, err;
     if (!app.skins.rename(id, newNameUtf8, newId, err)) {
         MessageBoxW(app.menuOwnerHwnd, utf8ToWide(err).c_str(),
-                    en ? L"Rename Failed" : L"重命名失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                    en ? L"Rename Failed" : L"Rename Failed", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return false;
     }
     if (app.settings.customSkin == id) {
@@ -1796,12 +1597,12 @@ bool promptRenameSkin(AppState& app, const std::string& id) {
 void confirmDeleteSkin(AppState& app, const std::string& id) {
     const SkinSpec* s = app.skins.find(id);
     if (!s) return;
-    std::wstring q = L"删除皮肤「" + utf8ToWide(s->name) + L"」？\n\n会从皮肤文件夹里删除这个文件，删除后需要重新导入。";
+    std::wstring q = L"Delete skin \"" + utf8ToWide(s->name) + L"\"?\n\nThis deletes the file from your skins folder. You would need to import it again.";
     if (MessageBoxW(app.menuOwnerHwnd, q.c_str(), L"KuroCat", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2) != IDYES) return;
     std::string removing = id;
     if (!app.skins.remove(removing)) {
-        MessageBoxW(app.menuOwnerHwnd, (L"无法删除 " + SkinLibrary::dir() + L"\\" + utf8ToWide(removing) + L".kurocat").c_str(),
-                    L"删除失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        MessageBoxW(app.menuOwnerHwnd, (L"Unable to delete " + SkinLibrary::dir() + L"\\" + utf8ToWide(removing) + L".kurocat").c_str(),
+                    L"Delete Failed", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return;
     }
     if (app.settings.customSkin == removing) { app.settings.customSkin.clear(); app.settings.saveToRegistry(); }
@@ -1827,13 +1628,13 @@ static void updateBatchDeleteUiCount(BatchDeleteSkinDlgState& st) {
     if (st.countLbl) {
         wchar_t buf[64] = {};
         if (st.en) swprintf_s(buf, L"Selected: %d / %zu", selCount, st.ids.size());
-        else swprintf_s(buf, L"\u5DF2\u9009\uFF1A%d / %zu \u6B3E", selCount, st.ids.size());
+        else swprintf_s(buf, L"Selected: %d / %zu", selCount, st.ids.size());
         SetWindowTextW(st.countLbl, buf);
     }
     if (st.delBtn) {
         wchar_t buf[64] = {};
         if (st.en) swprintf_s(buf, L"Delete (%d)", selCount);
-        else swprintf_s(buf, L"\u5220\u9664\u6240\u9009 (%d)", selCount);
+        else swprintf_s(buf, L"Delete (%d)", selCount);
         SetWindowTextW(st.delBtn, buf);
         EnableWindow(st.delBtn, selCount > 0 ? TRUE : FALSE);
     }
@@ -1899,7 +1700,7 @@ void confirmBatchDeleteSkins(AppState& app) {
     bool en = app.settings.isEnglish;
     if (app.skins.skins.empty()) {
         MessageBoxW(app.settingsWnd ? app.settingsWnd : app.menuOwnerHwnd,
-                    en ? L"No imported custom skins yet." : L"\u6682\u65E0\u5DF2\u5BFC\u5165\u7684\u81EA\u5B9A\u4E49\u76AE\u80A4\u3002",
+                    en ? L"No imported custom skins yet." : L"No imported custom skins yet.",
                     L"KuroCat", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
         return;
     }
@@ -1926,7 +1727,7 @@ void confirmBatchDeleteSkins(AppState& app) {
     HWND dlg = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
         clsName,
-        en ? L"Batch Delete Imported Skins" : L"\u6279\u91CF\u5220\u9664\u5DF2\u5BFC\u5165\u76AE\u80A4",
+        en ? L"Batch Delete Imported Skins" : L"Batch Delete Imported Skins",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         sx, sy, w, h,
         app.settingsWnd ? app.settingsWnd : app.menuOwnerHwnd,
@@ -1936,11 +1737,11 @@ void confirmBatchDeleteSkins(AppState& app) {
 
     HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     HWND tipLbl = CreateWindowExW(0, L"STATIC",
-        en ? L"Click items to toggle selection (built-in cats stay safe):" : L"\u70B9\u51FB\u5217\u8868\u591A\u9009\u8981\u5220\u9664\u7684\u76AE\u80A4\uFF08\u5185\u7F6E\u732B\u54AA\u4E0D\u53D7\u5F71\u54CD\uFF09\uFF1A",
+        en ? L"Click items to toggle selection (built-in cats stay safe):" : L"Click items to toggle selection (built-in cats stay safe):",
         WS_CHILD | WS_VISIBLE, 16, 14, 376, 20, dlg, nullptr, inst, nullptr);
-    HWND selAllBtn = CreateWindowExW(0, L"BUTTON", en ? L"Select All" : L"\u5168\u9009",
+    HWND selAllBtn = CreateWindowExW(0, L"BUTTON", en ? L"Select All" : L"Select All",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 16, 38, 72, 24, dlg, (HMENU)1002, inst, nullptr);
-    HWND selNoneBtn = CreateWindowExW(0, L"BUTTON", en ? L"Clear" : L"\u6E05\u7A7A",
+    HWND selNoneBtn = CreateWindowExW(0, L"BUTTON", en ? L"Clear" : L"Clear",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 94, 38, 72, 24, dlg, (HMENU)1003, inst, nullptr);
     st.countLbl = CreateWindowExW(0, L"STATIC", L"",
         WS_CHILD | WS_VISIBLE | SS_RIGHT, 220, 42, 172, 18, dlg, nullptr, inst, nullptr);
@@ -1952,14 +1753,14 @@ void confirmBatchDeleteSkins(AppState& app) {
     for (const auto& sk : app.skins.skins) {
         st.ids.push_back(sk.id);
         std::string line = app.skins.displayName(sk);
-        if (sk.id == app.settings.customSkin) line += en ? " [Active]" : " [\u6B63\u5728\u7A7F]";
+        if (sk.id == app.settings.customSkin) line += en ? " [Active]" : " [Active]";
         if (!sk.author.empty()) line += " - " + sk.author;
         SendMessageW(st.listHwnd, LB_ADDSTRING, 0, (LPARAM)utf8ToWide(line).c_str());
     }
 
-    HWND cancelBtn = CreateWindowExW(0, L"BUTTON", en ? L"Cancel" : L"\u53D6\u6D88",
+    HWND cancelBtn = CreateWindowExW(0, L"BUTTON", en ? L"Cancel" : L"Cancel",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 16, 340, 88, 28, dlg, (HMENU)IDCANCEL, inst, nullptr);
-    st.delBtn = CreateWindowExW(0, L"BUTTON", en ? L"Delete (0)" : L"\u5220\u9664\u6240\u9009 (0)",
+    st.delBtn = CreateWindowExW(0, L"BUTTON", en ? L"Delete (0)" : L"Delete (0)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 252, 340, 140, 28, dlg, (HMENU)IDOK, inst, nullptr);
 
     for (HWND c : {tipLbl, selAllBtn, selNoneBtn, st.countLbl, st.listHwnd, cancelBtn, st.delBtn}) {
@@ -1984,7 +1785,7 @@ void confirmBatchDeleteSkins(AppState& app) {
 
     std::wstring msgText = en
         ? (L"Delete " + std::to_wstring(st.selectedIds.size()) + L" selected .kurocat skin file(s)?")
-        : (L"\u786E\u8BA4\u6279\u91CF\u5220\u9664\u8FD9 " + std::to_wstring(st.selectedIds.size()) + L" \u6B3E\u76AE\u80A4\uFF1F\n\n\u4F1A\u4ECE\u76AE\u80A4\u6587\u4EF6\u5939\u91CC\u5220\u9664\u5BF9\u5E94\u6587\u4EF6\uFF0C\u5220\u9664\u540E\u9700\u8981\u91CD\u65B0\u5BFC\u5165\u3002");
+        : (L"Delete " + std::to_wstring(st.selectedIds.size()) + L" selected .kurocat skin file(s)?");
     if (MessageBoxW(app.settingsWnd ? app.settingsWnd : app.menuOwnerHwnd, msgText.c_str(), L"KuroCat",
                     MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2) != IDYES) {
         return;
@@ -1999,7 +1800,7 @@ void confirmBatchDeleteSkins(AppState& app) {
     if (!failed.empty()) {
         std::wstring warn = en
             ? (L"Deleted " + std::to_wstring(removed.size()) + L", failed " + std::to_wstring(failed.size()) + L".")
-            : (L"\u5DF2\u5220\u9664 " + std::to_wstring(removed.size()) + L" \u6B3E\uFF0C\u6709 " + std::to_wstring(failed.size()) + L" \u6B3E\u65E0\u6CD5\u5220\u9664\u3002");
+            : (L"Deleted " + std::to_wstring(removed.size()) + L", failed " + std::to_wstring(failed.size()) + L".");
         MessageBoxW(app.settingsWnd ? app.settingsWnd : app.menuOwnerHwnd, warn.c_str(), L"KuroCat", MB_OK | MB_ICONWARNING | MB_TOPMOST);
     }
     refreshDressingRoom(app);
@@ -2009,17 +1810,20 @@ void confirmBatchDeleteSkins(AppState& app) {
 void confirmDeleteKeyboardSkin(AppState& app, const std::string& id) {
     const KeyboardSkinSpec* kb = app.kbLibrary.find(id);
     if (!kb) return;
-    std::wstring q = L"\u5220\u9664\u952E\u76D8\u76AE\u80A4\u300C" + utf8ToWide(kb->name) + L"\u300D\uFF1F\n\n\u4F1A\u4ECE\u952E\u76D8\u76AE\u80A4\u6587\u4EF6\u5939\u91CC\u5220\u9664\u8FD9\u4E2A\u6587\u4EF6\uFF0C\u5220\u9664\u540E\u9700\u8981\u91CD\u65B0\u5BFC\u5165\u3002";
+    std::wstring q = L"Delete keyboard skin \"" + utf8ToWide(kb->name) + L"\"?\n\nThis deletes the file from your keyboard skins folder. You would need to import it again.";
     if (MessageBoxW(app.menuOwnerHwnd, q.c_str(), L"KuroCat", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2) != IDYES) return;
     std::string removing = id;
     if (!app.kbLibrary.remove(removing)) {
-        MessageBoxW(app.menuOwnerHwnd, (L"\u65E0\u6CD5\u5220\u9664 " + KeyboardSkinLibrary::directory() + L"\\" + utf8ToWide(removing) + L".kurokb").c_str(),
-                    L"\u5220\u9664\u5931\u8D25", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        MessageBoxW(app.menuOwnerHwnd, (L"Unable to delete " + KeyboardSkinLibrary::directory() + L"\\" + utf8ToWide(removing) + L".kurokb").c_str(),
+                    L"Delete Failed", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return;
     }
     if (app.settings.customKeyboard == removing) { app.settings.customKeyboard.clear(); app.settings.saveToRegistry(); }
     refreshDressingRoom(app);
 }
+
+void refreshOutfitCombo(AppState& app);
+void refreshCountryCombo(AppState& app);
 
 namespace settings_ui {
 enum CtrlId : int {
@@ -2059,6 +1863,8 @@ enum CtrlId : int {
     ID_OBS_COMBO,
     ID_CHK_OBS_HIDE,
     ID_LANG_COMBO,
+    ID_OUTFIT_COMBO,
+    ID_COUNTRY_COMBO,
     ID_BTN_SKINS_DIR,
     ID_BTN_KB_DIR,
     ID_BTN_EDIT_MODE,
@@ -2104,12 +1910,12 @@ void rebuildCombosAndSync(AppState& app) {
     if (coatCb) {
         SendMessageW(coatCb, CB_RESETCONTENT, 0, 0);
         const wchar_t* builtins[6] = {
-            tr(L"\u7ECF\u5178\u5C0F\u9ED1\u732B", L"Classic Black Cat"),
-            tr(L"\u6316\u7164\u66B9\u7F57\u732B", L"Siamese Cat"),
-            tr(L"\u7F8E\u77ED\u94F6\u864E\u6591", L"Silver Tabby Shorthair"),
-            tr(L"\u6A58\u767D\u732B", L"Orange & White Cat"),
-            tr(L"\u5446\u732B", L"Dazed Cat"),
-            tr(L"\u72F8\u82B1\u732B", L"Tabby Cat")
+            tr(L"Classic Black Cat", L"Classic Black Cat"),
+            tr(L"Siamese Cat", L"Siamese Cat"),
+            tr(L"Silver Tabby Shorthair", L"Silver Tabby Shorthair"),
+            tr(L"Orange & White Cat", L"Orange & White Cat"),
+            tr(L"Dazed Cat", L"Dazed Cat"),
+            tr(L"Tabby Cat", L"Tabby Cat")
         };
         for (int i = 0; i < 6; ++i) SendMessageW(coatCb, CB_ADDSTRING, 0, (LPARAM)builtins[i]);
         int sel = (int)app.settings.coatTheme;
@@ -2136,13 +1942,13 @@ void rebuildCombosAndSync(AppState& app) {
     if (eyeCb) {
         SendMessageW(eyeCb, CB_RESETCONTENT, 0, 0);
         const wchar_t* eyes[7] = {
-            tr(L"\u8367\u5149\u9EC4\u7EFF", L"Neon Chartreuse"),
-            tr(L"\u66B9\u7F57\u5B9D\u77F3\u84DD", L"Siamese Ice Blue"),
-            tr(L"\u7425\u73C0\u91D1\u77B3", L"Warm Amber"),
-            tr(L"\u51B0\u6676\u6D45\u84DD", L"Ice Cyan"),
-            tr(L"\u67D4\u548C\u7425\u73C0", L"Soft Amber"),
-            tr(L"\u6DE1\u91D1\u9752\u7EFF", L"Golden Hazel"),
-            tr(L"\u6A44\u6984\u91D1", L"Olive Gold")
+            tr(L"Neon Chartreuse", L"Neon Chartreuse"),
+            tr(L"Siamese Ice Blue", L"Siamese Ice Blue"),
+            tr(L"Warm Amber", L"Warm Amber"),
+            tr(L"Ice Cyan", L"Ice Cyan"),
+            tr(L"Soft Amber", L"Soft Amber"),
+            tr(L"Golden Hazel", L"Golden Hazel"),
+            tr(L"Olive Gold", L"Olive Gold")
         };
         for (int i = 0; i < 7; ++i) SendMessageW(eyeCb, CB_ADDSTRING, 0, (LPARAM)eyes[i]);
         SendMessageW(eyeCb, CB_SETCURSEL, (WPARAM)(int)app.settings.eyeTheme, 0);
@@ -2154,9 +1960,9 @@ void rebuildCombosAndSync(AppState& app) {
     if (kbCb) {
         SendMessageW(kbCb, CB_RESETCONTENT, 0, 0);
         const wchar_t* kbs[3] = {
-            tr(L"\u7ECF\u5178\u5976\u767D\u6696\u9EC4", L"Classic Milk White"),
-            tr(L"\u6697\u591C\u6781\u5BA2\u9ED1", L"Midnight Hacker Black"),
-            tr(L"\u590D\u53E4\u5976\u6CB9\u7070", L"Retro Cream Gray")
+            tr(L"Classic Milk White", L"Classic Milk White"),
+            tr(L"Midnight Geek Black", L"Midnight Hacker Black"),
+            tr(L"Retro Cream Grey", L"Retro Cream Grey")
         };
         for (int i = 0; i < 3; ++i) SendMessageW(kbCb, CB_ADDSTRING, 0, (LPARAM)kbs[i]);
         int sel = (int)app.settings.keyboardTheme;
@@ -2455,8 +2261,18 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     app->settings.saveToRegistry();
                     applyOBSMode(*app);
                     refreshSettingsWindow(*app);
+                } else if (id == ID_OUTFIT_COMBO && sel <= outfits::Count) {
+                    app->settings.outfit = sel;
+                    app->settings.saveToRegistry();
+                    applyOutfit(*app);
+                } else if (id == ID_COUNTRY_COMBO && sel <= (int)outfits::countries().size()) {
+                    app->settings.country = sel == 0 ? 0 : outfits::packCode(outfits::countries()[sel - 1].code);
+                    app->settings.saveToRegistry();
+                    applyOutfit(*app);
+                    app->forceRedraw = true; // National Day colours can change without the outfit changing
+                    refreshOutfitCombo(*app);
                 } else if (id == ID_LANG_COMBO) {
-                    bool newEn = (sel == 1);
+                    bool newEn = true;
                     if (newEn != app->settings.isEnglish) {
                         app->settings.isEnglish = newEn;
                         app->settings.saveToRegistry();
@@ -2561,8 +2377,8 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                         app->settings.saveToRegistry();
                         if (app->settings.fullClickThrough) {
                             showTrayBalloon(*app,
-                                L"KuroCat \u5DF2\u5F00\u542F\u5B8C\u5168\u9F20\u6807\u7A7F\u900F",
-                                L"\u53D6\u6D88\u65B9\u5F0F\uFF1A\u6309 Ctrl+Alt+Shift+P\uFF0C\u6216\u6309\u4F4F Alt \u952E\u53F3\u952E\u5C0F\u732B\uFF0C\u6216\u70B9\u53F3\u4E0B\u89D2\u6258\u76D8\u56FE\u6807");
+                                L"KuroCat: full click-through is ON",
+                                L"To turn it off: press Ctrl+Alt+Shift+P, hold Alt and right-click the cat, or click the tray icon");
                         }
                         break;
                     case ID_CHK_AUTOSTART:
@@ -2591,7 +2407,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     case ID_BTN_CHOOSE_SKINS_DIR: {
                         std::wstring chosen;
                         if (settings_ui::pickFolderDialog(hwnd,
-                                app->settings.isEnglish ? L"Choose Skins Folder" : L"\u9009\u62E9\u76AE\u80A4\u6587\u4EF6\u5939",
+                                app->settings.isEnglish ? L"Choose Skins Folder" : L"Choose Skins Folder",
                                 SkinLibrary::dir(), chosen)) {
                             applySkinsDirectory(*app, chosen);
                         }
@@ -2647,7 +2463,7 @@ void showSettingsWindow(AppState& app) {
     float dpiScale = GetDeviceCaps(screen, LOGPIXELSY) / 96.0f;
     ReleaseDC(nullptr, screen);
 
-    const int W = 540, H = 740;
+    const int W = 540, H = 774;
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     RECT frameRc = { 0, 0, 0, 0 };
     AdjustWindowRectEx(&frameRc, style, FALSE, 0);
@@ -2676,7 +2492,7 @@ void showSettingsWindow(AppState& app) {
     int posX = std::max((int)work.left, (int)(work.left + work.right - winW) / 2);
     int posY = std::max((int)work.top, (int)(work.top + work.bottom - winH) / 2);
     HWND win = CreateWindowExW(0, SETTINGS_WINDOW_CLASS,
-        tr(L"KuroCat \u8BBE\u7F6E", L"KuroCat Settings"), style,
+        tr(L"KuroCat Settings", L"KuroCat Settings"), style,
         posX, posY,
         winW, winH, nullptr, nullptr, inst, nullptr);
     if (!win) return;
@@ -2692,93 +2508,97 @@ void showSettingsWindow(AppState& app) {
 
     using namespace settings_ui;
     // Section 1: Appearance & Orientation
-    addCtrl(L"BUTTON", tr(L"\u5916\u89C2\u4E0E\u65B9\u5411", L"Appearance & Orientation"), BS_GROUPBOX, 14, 10, 512, 264, 0, true);
+    addCtrl(L"BUTTON", tr(L"Appearance && Orientation", L"Appearance && Orientation"), BS_GROUPBOX, 14, 10, 512, 264, 0, true);
 
-    addCtrl(L"STATIC", tr(L"\u732B\u54AA\u76AE\u80A4", L"Cat Skin"), SS_LEFT, 28, 38, 76, 20, 0);
-    addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 34, 148, 220, ID_COAT_COMBO);
-    addCtrl(L"BUTTON", tr(L"\u6362\u88C5\u95F4", L"Wardrobe"), BS_PUSHBUTTON | WS_TABSTOP, 262, 34, 60, 24, ID_BTN_DRESSING);
-    addCtrl(L"BUTTON", tr(L"\u6539\u540D", L"Name"), BS_PUSHBUTTON | WS_TABSTOP, 326, 34, 48, 24, ID_BTN_RENAME_SKIN);
-    addCtrl(L"BUTTON", tr(L"\U0001F5D1\u5220", L"Del"), BS_OWNERDRAW | WS_TABSTOP, 378, 34, 52, 24, ID_BTN_DEL_SKIN, true);
-    addCtrl(L"BUTTON", tr(L"\u6279\u91CF\u5220\u9664\u2026", L"Batch Del..."), BS_PUSHBUTTON | WS_TABSTOP, 434, 34, 78, 24, ID_BTN_BATCH_DEL_SKIN);
+    addCtrl(L"STATIC", tr(L"Cat Skin", L"Cat Skin"), SS_LEFT, 28, 38, 76, 20, 0);
+    addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 34, 126, 220, ID_COAT_COMBO);
+    SendMessageW(GetDlgItem(win, ID_COAT_COMBO), CB_SETDROPPEDWIDTH, 260, 0);
+    addCtrl(L"BUTTON", tr(L"Wardrobe", L"Wardrobe"), BS_PUSHBUTTON | WS_TABSTOP, 240, 34, 70, 24, ID_BTN_DRESSING);
+    addCtrl(L"BUTTON", L"Rename", BS_PUSHBUTTON | WS_TABSTOP, 314, 34, 60, 24, ID_BTN_RENAME_SKIN);
+    addCtrl(L"BUTTON", L"Delete", BS_OWNERDRAW | WS_TABSTOP, 378, 34, 52, 24, ID_BTN_DEL_SKIN, true);
+    addCtrl(L"BUTTON", tr(L"Batch Del...", L"Batch Del..."), BS_PUSHBUTTON | WS_TABSTOP, 434, 34, 78, 24, ID_BTN_BATCH_DEL_SKIN);
 
-    addCtrl(L"STATIC", tr(L"\u76AE\u80A4\u76EE\u5F55", L"Skins Dir"), SS_LEFT, 28, 70, 76, 20, 0);
+    addCtrl(L"STATIC", tr(L"Skins Dir", L"Skins Dir"), SS_LEFT, 28, 70, 76, 20, 0);
     addCtrl(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, 110, 70, 178, 20, ID_SKINS_DIR_PATH);
-    addCtrl(L"BUTTON", tr(L"\u9009\u62E9\u6587\u4EF6\u5939\u2026", L"Choose..."), BS_PUSHBUTTON | WS_TABSTOP, 292, 66, 100, 24, ID_BTN_CHOOSE_SKINS_DIR);
-    addCtrl(L"BUTTON", tr(L"\u6253\u5F00", L"Open"), BS_PUSHBUTTON | WS_TABSTOP, 396, 66, 50, 24, ID_BTN_OPEN_SKINS_DIR);
-    addCtrl(L"BUTTON", tr(L"\u9ED8\u8BA4", L"Reset"), BS_PUSHBUTTON | WS_TABSTOP, 450, 66, 62, 24, ID_BTN_RESET_SKINS_DIR);
+    addCtrl(L"BUTTON", tr(L"Choose...", L"Choose..."), BS_PUSHBUTTON | WS_TABSTOP, 292, 66, 100, 24, ID_BTN_CHOOSE_SKINS_DIR);
+    addCtrl(L"BUTTON", tr(L"Open", L"Open"), BS_PUSHBUTTON | WS_TABSTOP, 396, 66, 50, 24, ID_BTN_OPEN_SKINS_DIR);
+    addCtrl(L"BUTTON", tr(L"Reset", L"Reset"), BS_PUSHBUTTON | WS_TABSTOP, 450, 66, 62, 24, ID_BTN_RESET_SKINS_DIR);
 
-    addCtrl(L"STATIC", tr(L"\u77B3\u8272\u5207\u6362", L"Eye Color"), SS_LEFT, 28, 102, 76, 20, 0);
+    addCtrl(L"STATIC", tr(L"Eye Colour", L"Eye Colour"), SS_LEFT, 28, 102, 76, 20, 0);
     addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 98, 290, 220, ID_EYE_COMBO);
-    addCtrl(L"BUTTON", tr(L"\u6846\u9009\u8C03\u6574", L"Edit Box"), BS_PUSHBUTTON | WS_TABSTOP, 410, 98, 102, 24, ID_BTN_EDIT_MODE);
+    addCtrl(L"BUTTON", tr(L"Edit Box", L"Edit Box"), BS_PUSHBUTTON | WS_TABSTOP, 410, 98, 102, 24, ID_BTN_EDIT_MODE);
 
-    addCtrl(L"STATIC", tr(L"\u952E\u76D8\u914D\u8272", L"Keyboard"), SS_LEFT, 28, 134, 76, 20, 0);
+    addCtrl(L"STATIC", tr(L"Keyboard", L"Keyboard"), SS_LEFT, 28, 134, 76, 20, 0);
     addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 130, 290, 220, ID_KB_COMBO);
-    addCtrl(L"BUTTON", tr(L"\u5BFC\u5165\u952E\u76D8\u2026", L"Import..."), BS_PUSHBUTTON | WS_TABSTOP, 410, 130, 102, 24, ID_BTN_IMPORT_KB);
+    addCtrl(L"BUTTON", tr(L"Import...", L"Import..."), BS_PUSHBUTTON | WS_TABSTOP, 410, 130, 102, 24, ID_BTN_IMPORT_KB);
 
-    addCtrl(L"STATIC", tr(L"\u7F29\u653E\u5927\u5C0F", L"Pet Scale"), SS_LEFT, 28, 168, 76, 20, 0);
+    addCtrl(L"STATIC", tr(L"Pet Scale", L"Pet Scale"), SS_LEFT, 28, 168, 76, 20, 0);
     HWND scaleSb = addCtrl(L"SCROLLBAR", L"", SBS_HORZ | WS_TABSTOP, 110, 168, 290, 18, ID_SCALE_SCROLL);
     SetScrollRange(scaleSb, SB_CTL, 45, 250, FALSE);
     addCtrl(L"STATIC", L"100%", SS_RIGHT, 410, 168, 48, 20, ID_SCALE_VAL);
 
-    addCtrl(L"STATIC", tr(L"\u671D\u5411\u89D2\u5EA6", L"Rotation"), SS_LEFT, 28, 200, 76, 20, 0);
+    addCtrl(L"STATIC", tr(L"Rotation", L"Rotation"), SS_LEFT, 28, 200, 76, 20, 0);
     HWND rotSb = addCtrl(L"SCROLLBAR", L"", SBS_HORZ | WS_TABSTOP, 110, 200, 290, 18, ID_ROT_SCROLL);
     SetScrollRange(rotSb, SB_CTL, -180, 180, FALSE);
     addCtrl(L"STATIC", L"0\u00B0", SS_RIGHT, 408, 200, 42, 20, ID_ROT_VAL);
-    addCtrl(L"BUTTON", tr(L"\u5F52\u96F6", L"0\u00B0"), BS_PUSHBUTTON | WS_TABSTOP, 458, 196, 54, 24, ID_BTN_ROT_ZERO);
+    addCtrl(L"BUTTON", L"Reset", BS_PUSHBUTTON | WS_TABSTOP, 458, 196, 54, 24, ID_BTN_ROT_ZERO);
 
-    addCtrl(L"BUTTON", tr(L"\u6C34\u5E73\u7FFB\u8F6C", L"Flip Horizontal"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 234, 140, 22, ID_CHK_FLIP);
-    addCtrl(L"BUTTON", tr(L"\u767D\u8272\u8D34\u7EB8\u63CF\u8FB9", L"White Sticker Outline"), BS_AUTOCHECKBOX | WS_TABSTOP, 180, 234, 180, 22, ID_CHK_OUTLINE);
-    addCtrl(L"BUTTON", tr(L"\u91CD\u7F6E\u4F4D\u7F6E\u4E0E\u671D\u5411", L"Reset Pose"), BS_PUSHBUTTON | WS_TABSTOP, 384, 232, 128, 24, ID_BTN_RESET_POS);
+    addCtrl(L"BUTTON", tr(L"Flip Horizontal", L"Flip Horizontal"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 234, 140, 22, ID_CHK_FLIP);
+    addCtrl(L"BUTTON", tr(L"White Sticker Outline", L"White Sticker Outline"), BS_AUTOCHECKBOX | WS_TABSTOP, 180, 234, 180, 22, ID_CHK_OUTLINE);
+    addCtrl(L"BUTTON", tr(L"Reset Pose", L"Reset Pose"), BS_PUSHBUTTON | WS_TABSTOP, 384, 232, 128, 24, ID_BTN_RESET_POS);
 
     // Section 2: Interaction & Effects
-    addCtrl(L"BUTTON", tr(L"\u4E92\u52A8\u4E0E\u7279\u6548", L"Interaction & Effects"), BS_GROUPBOX, 14, 284, 512, 208, 0, true);
-    addCtrl(L"BUTTON", tr(L"\u62CE\u8D77\u62D6\u62FD\u52A8\u753B", L"Scruff-Drag Lift Animation"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 310, 236, 22, ID_CHK_DRAG_ANIM);
-    addCtrl(L"BUTTON", tr(L"\u9AD8\u901F\u6253\u5B57\u751F\u6C14\u8868\u60C5", L"Angry Expression on Fast Typing"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 310, 236, 22, ID_CHK_ANGER);
-    addCtrl(L"BUTTON", tr(L"\u6478\u732B\u4E92\u52A8\u4E0E\u5495\u565C\u7279\u6548", L"Petting & Purr Sparkles"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 338, 236, 22, ID_CHK_PET);
-    addCtrl(L"BUTTON", tr(L"\u663E\u793A\u6309\u952E\u6C14\u6CE1", L"Show Keyboard Key Badges"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 338, 236, 22, ID_CHK_BADGES);
-    addCtrl(L"BUTTON", tr(L"\u663E\u793A\u9F20\u6807\u70B9\u51FB", L"Show Mouse Click Badges"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 366, 236, 22, ID_CHK_MOUSE_BADGES);
-    addCtrl(L"BUTTON", tr(L"\u663E\u793A\u952E\u76D8\u5B57\u7B26", L"Show Keycap Legends"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 366, 236, 22, ID_CHK_LEGENDS);
-    addCtrl(L"BUTTON", tr(L"\u952E\u76D8\u8DD1\u9A6C\u706F\u6D41\u5149", L"Keyboard RGB Marquee"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 394, 236, 22, ID_CHK_MARQUEE);
-    addCtrl(L"BUTTON", tr(L"\u952E\u76D8\u6C34\u5E73\u6446\u653E", L"Level Keyboard"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 394, 236, 22, ID_CHK_LEVEL_KEYBOARD);
+    addCtrl(L"BUTTON", tr(L"Interaction && Effects", L"Interaction && Effects"), BS_GROUPBOX, 14, 284, 512, 208, 0, true);
+    addCtrl(L"BUTTON", tr(L"Scruff-Drag Lift Animation", L"Scruff-Drag Lift Animation"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 310, 236, 22, ID_CHK_DRAG_ANIM);
+    addCtrl(L"BUTTON", tr(L"Angry Expression on Fast Typing", L"Angry Expression on Fast Typing"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 310, 236, 22, ID_CHK_ANGER);
+    addCtrl(L"BUTTON", tr(L"Petting && Purr Sparkles", L"Petting && Purr Sparkles"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 338, 236, 22, ID_CHK_PET);
+    addCtrl(L"BUTTON", tr(L"Show Keyboard Key Badges", L"Show Keyboard Key Badges"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 338, 236, 22, ID_CHK_BADGES);
+    addCtrl(L"BUTTON", tr(L"Show Mouse Click Badges", L"Show Mouse Click Badges"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 366, 236, 22, ID_CHK_MOUSE_BADGES);
+    addCtrl(L"BUTTON", tr(L"Show Keycap Legends", L"Show Keycap Legends"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 366, 236, 22, ID_CHK_LEGENDS);
+    addCtrl(L"BUTTON", tr(L"Keyboard RGB Marquee", L"Keyboard RGB Marquee"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 394, 236, 22, ID_CHK_MARQUEE);
+    addCtrl(L"BUTTON", tr(L"Level Keyboard", L"Level Keyboard"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 394, 236, 22, ID_CHK_LEVEL_KEYBOARD);
 
-    addCtrl(L"STATIC", tr(L"\u591A\u952E\u6253\u5B57", L"Multi-Key"), SS_LEFT, 28, 426, 90, 20, 0);
+    addCtrl(L"STATIC", tr(L"Multi-Key", L"Multi-Key"), SS_LEFT, 28, 426, 90, 20, 0);
     HWND limbCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 124, 422, 388, 140, ID_TYPING_LIMB_COMBO);
-    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u540E\u811A + \u5C3E\u5DF4\uFF083\u952E\u540E\u811A / 4\u952E\u5C3E\u5DF4\uFF09", L"Hind Foot + Tail (3-Key / 4-Key)"));
-    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u7528\u7B2C\u4E09\u53EA\u811A\u6253\u5B57\uFF08\u4EC5\u540E\u811A\uFF09", L"3rd Hind Foot Only"));
-    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u7528\u5C3E\u5DF4\u6253\u5B57\uFF08\u4EC5\u5C3E\u5DF4\uFF09", L"Tail Typing Only"));
-    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u53EA\u7528\u4E24\u53EA\u722A\u722A\u6253\u5B57", L"Two Front Paws Only"));
+    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Hind Foot + Tail (3-Key / 4-Key)", L"Hind Foot + Tail (3-Key / 4-Key)"));
+    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"3rd Hind Foot Only", L"3rd Hind Foot Only"));
+    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Tail Typing Only", L"Tail Typing Only"));
+    SendMessageW(limbCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Two Front Paws Only", L"Two Front Paws Only"));
 
-    addCtrl(L"STATIC", tr(L"\u6570\u4F4D\u677F\u6A21\u5F0F", L"Tablet Mode"), SS_LEFT, 28, 458, 90, 20, 0);
+    addCtrl(L"STATIC", tr(L"Tablet Mode", L"Tablet Mode"), SS_LEFT, 28, 458, 90, 20, 0);
     HWND tabCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 124, 454, 388, 120, ID_TABLET_COMBO);
-    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u81EA\u52A8\u68C0\u6D4B\uFF08\u8FDE\u63A5\u6570\u4F4D\u677F\u65F6\u81EA\u52A8\u5207\u6362\uFF09", L"Auto-Detect (Switch When Connected)"));
-    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u59CB\u7EC8\u663E\u793A\u6570\u4F4D\u677F\u4E0E\u89E6\u63A7\u7B14", L"Always Show Tablet & Stylus"));
-    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u59CB\u7EC8\u663E\u793A\u9F20\u6807", L"Always Show Mouse"));
+    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Auto-Detect (Switch When Connected)", L"Auto-Detect (Switch When Connected)"));
+    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Always Show Tablet & Stylus", L"Always Show Tablet & Stylus"));
+    SendMessageW(tabCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Always Show Mouse", L"Always Show Mouse"));
 
     // Section 3: Window & System
-    addCtrl(L"BUTTON", tr(L"\u7A97\u53E3\u4E0E\u7CFB\u7EDF", L"Window & System"), BS_GROUPBOX, 14, 502, 512, 224, 0, true);
-    addCtrl(L"BUTTON", tr(L"\u7A97\u53E3\u7F6E\u9876\u663E\u793A", L"Always On Top"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 528, 236, 22, ID_CHK_TOPMOST);
-    addCtrl(L"BUTTON", tr(L"\u5168\u5C4F\u5E94\u7528\u65F6\u81EA\u52A8\u9690\u85CF", L"Auto-Hide in Fullscreen"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 528, 236, 22, ID_CHK_AUTOHIDE_FS);
-    addCtrl(L"BUTTON", tr(L"\u5B8C\u5168\u9F20\u6807\u7A7F\u900F (Alt \u4E34\u65F6\u89E3\u9501)", L"Full Click-Through (Hold Alt)"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 556, 236, 22, ID_CHK_CLICKTHROUGH);
-    addCtrl(L"BUTTON", tr(L"\u5F00\u673A\u81EA\u52A8\u542F\u52A8", L"Launch at Startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 556, 236, 22, ID_CHK_AUTOSTART);
-    addCtrl(L"BUTTON", tr(L"\u59CB\u7EC8\u4EE5\u7BA1\u7406\u5458\u8EAB\u4EFD\u8FD0\u884C", L"Always Run as Administrator"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 584, 236, 22, ID_CHK_RUN_ADMIN);
-    addCtrl(L"BUTTON", app.isElevated ? tr(L"\u2713 \u5DF2\u7BA1\u7406\u5458\u8FD0\u884C", L"\u2713 Running as Admin")
-                                      : tr(L"\u7BA1\u7406\u5458\u8EAB\u4EFD\u91CD\u542F", L"Restart as Admin"),
+    addCtrl(L"BUTTON", tr(L"Window && System", L"Window && System"), BS_GROUPBOX, 14, 502, 512, 258, 0, true);
+    addCtrl(L"BUTTON", tr(L"Always On Top", L"Always On Top"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 528, 236, 22, ID_CHK_TOPMOST);
+    addCtrl(L"BUTTON", tr(L"Auto-Hide in Fullscreen", L"Auto-Hide in Fullscreen"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 528, 236, 22, ID_CHK_AUTOHIDE_FS);
+    addCtrl(L"BUTTON", tr(L"Full Click-Through (Hold Alt)", L"Full Click-Through (Hold Alt)"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 556, 236, 22, ID_CHK_CLICKTHROUGH);
+    addCtrl(L"BUTTON", tr(L"Launch at Startup", L"Launch at Startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 276, 556, 236, 22, ID_CHK_AUTOSTART);
+    addCtrl(L"BUTTON", tr(L"Always Run as Administrator", L"Always Run as Administrator"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 584, 236, 22, ID_CHK_RUN_ADMIN);
+    addCtrl(L"BUTTON", app.isElevated ? tr(L"\u2713 Running as Admin", L"\u2713 Running as Admin")
+                                      : tr(L"Restart as Admin", L"Restart as Admin"),
             BS_PUSHBUTTON | WS_TABSTOP, 276, 582, 148, 24, ID_BTN_RELAUNCH_ADMIN);
-    addCtrl(L"BUTTON", tr(L"\u542C\u6B4C\u81EA\u52A8\u6234\u8033\u673A\uFF08\u97F3\u4E50/\u5A92\u4F53\u64AD\u653E\u5668\uFF09", L"Auto Headphones on Music"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 612, 340, 22, ID_CHK_AUTO_HEADPHONES);
+    addCtrl(L"BUTTON", tr(L"Auto Headphones on Music", L"Auto Headphones on Music"), BS_AUTOCHECKBOX | WS_TABSTOP, 28, 612, 340, 22, ID_CHK_AUTO_HEADPHONES);
 
-    addCtrl(L"STATIC", tr(L"OBS \u76F4\u64AD", L"OBS Capture"), SS_LEFT, 28, 646, 78, 20, 0);
+    addCtrl(L"STATIC", tr(L"OBS Capture", L"OBS Capture"), SS_LEFT, 28, 646, 78, 20, 0);
     HWND obsCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, 642, 210, 120, ID_OBS_COMBO);
-    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"\u5173\u95ED\uFF08\u6B63\u5E38\u60AC\u6D6E\uFF09", L"Off (Normal Overlay)"));
-    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"OBS \u900F\u660E\u7A97\u53E3\uFF08\u9700 WGC \u91C7\u96C6\uFF09", L"OBS Transparent (Needs WGC)"));
-    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"OBS \u7EFF\u5E55\uFF08\u901A\u7528\u517C\u5BB9\uFF0C\u63A8\u8350\u76F4\u64AD\u59EC\uFF09", L"OBS Green Screen (Universal)"));
-    addCtrl(L"BUTTON", tr(L"\u540E\u53F0\u6355\u83B7\uFF08\u9690\u85CF\u684C\u9762\uFF09", L"Hide on Desktop"), BS_AUTOCHECKBOX | WS_TABSTOP, 332, 644, 180, 22, ID_CHK_OBS_HIDE);
+    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"Off (Normal Overlay)", L"Off (Normal Overlay)"));
+    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"OBS Transparent (Needs WGC)", L"OBS Transparent (Needs WGC)"));
+    SendMessageW(obsCb, CB_ADDSTRING, 0, (LPARAM)tr(L"OBS Green Screen (Universal)", L"OBS Green Screen (Universal)"));
+    addCtrl(L"BUTTON", tr(L"Hide on Desktop", L"Hide on Desktop"), BS_AUTOCHECKBOX | WS_TABSTOP, 332, 644, 180, 22, ID_CHK_OBS_HIDE);
 
-    addCtrl(L"STATIC", tr(L"\u754C\u9762\u8BED\u8A00", L"Language"), SS_LEFT, 28, 680, 78, 20, 0);
-    HWND langCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, 676, 150, 90, ID_LANG_COMBO);
-    SendMessageW(langCb, CB_ADDSTRING, 0, (LPARAM)L"\u7B80\u4F53\u4E2D\u6587");
-    SendMessageW(langCb, CB_ADDSTRING, 0, (LPARAM)L"English");
-    addCtrl(L"BUTTON", tr(L"\u76AE\u80A4\u76EE\u5F55", L"Skins Dir"), BS_PUSHBUTTON | WS_TABSTOP, 290, 676, 106, 24, ID_BTN_SKINS_DIR);
-    addCtrl(L"BUTTON", tr(L"\u952E\u76D8\u76EE\u5F55", L"Keyboards Dir"), BS_PUSHBUTTON | WS_TABSTOP, 406, 676, 106, 24, ID_BTN_KB_DIR);
+    addCtrl(L"STATIC", L"Outfit", SS_LEFT, 28, 680, 78, 20, 0);
+    addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 676, 172, 400, ID_OUTFIT_COMBO);
+    SendMessageW(GetDlgItem(win, ID_OUTFIT_COMBO), CB_SETDROPPEDWIDTH, 260, 0);
+    refreshOutfitCombo(app);
+    addCtrl(L"STATIC", L"Country", SS_LEFT, 28, 714, 78, 20, 0);
+    addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 110, 710, 286, 420, ID_COUNTRY_COMBO);
+    refreshCountryCombo(app);
+    addCtrl(L"BUTTON", tr(L"Skins Dir", L"Skins Dir"), BS_PUSHBUTTON | WS_TABSTOP, 290, 676, 106, 24, ID_BTN_SKINS_DIR);
+    addCtrl(L"BUTTON", tr(L"Keyboards Dir", L"Keyboards Dir"), BS_PUSHBUTTON | WS_TABSTOP, 406, 676, 106, 24, ID_BTN_KB_DIR);
 
     settings_ui::rebuildCombosAndSync(app);
     ShowWindow(win, SW_SHOWNORMAL);
@@ -3116,76 +2936,72 @@ void handleUpdateCheckResult(AppState& app, const UpdateCheckResult& res) {
         app.availableUpdateUrl = res.releaseUrl;
         if (!res.manual && app.settings.suppressAutoUpdatePrompt) return;
 
-        std::wstring title = en ? L"KuroCat Update Available" : L"KuroCat \u66F4\u65B0\u63D0\u9192";
+        std::wstring title = en ? L"KuroCat Update Available" : L"KuroCat Update Available";
         std::wstring heading = en
             ? (L"New KuroCat version " + res.latestTag + L" is available")
-            : (L"\u53D1\u73B0 KuroCat \u65B0\u7248\u672C " + res.latestTag);
+            : (L"New KuroCat version " + res.latestTag);
         std::wstring body = en
             ? (L"Current version: v" + std::wstring(APP_VERSION)
                 + L"\nRunning executable: " + currentExePath()
                 + L"\n\nIf you already downloaded the new version, double-click the new exe to replace this copy automatically."
                 + L"\n\nClick \"Update Now\" to download, update, and restart automatically.\nClick \"Later\" to stop automatic update prompts (you can still check manually from the menu).")
-            : (L"\u5F53\u524D\u7248\u672C\uFF1Av" + std::wstring(APP_VERSION)
-                + L"\n\u5F53\u524D\u8FD0\u884C\u7684\u7A0B\u5E8F\uFF1A" + currentExePath()
-                + L"\n\n\u5982\u679C\u4F60\u5DF2\u7ECF\u4E0B\u8F7D\u8FC7\u65B0\u7248\uFF0C\u76F4\u63A5\u53CC\u51FB\u65B0\u7248 exe \u5373\u53EF\u81EA\u52A8\u66FF\u6362\u6389\u8FD9\u4E2A\u65E7\u7248\u3002"
-                + L"\n\n\u70B9\u51FB\u300C\u7ACB\u5373\u66F4\u65B0\u300D\u5C06\u81EA\u52A8\u4E0B\u8F7D\u5E76\u66F4\u65B0\u91CD\u542F\uFF1B\n\u70B9\u51FB\u300C\u6682\u4E0D\u66F4\u65B0\u300D\u540E\u7EED\u5C06\u4E0D\u518D\u81EA\u52A8\u5F39\u7A97\u63D0\u9192\uFF08\u968F\u65F6\u53EF\u5728\u53F3\u952E\u83DC\u5355\u70B9\u51FB\u300C\u68C0\u67E5\u66F4\u65B0\u300D\uFF09\u3002");
+            : (L"Current version: v" + std::wstring(APP_VERSION)
+                + L"\nRunning executable: " + currentExePath()
+                + L""
+                + L"");
         showUpdateResultWindow(
             app, UpdateDialogKind::UpdateAvailable, title, heading, body, false, res.manual,
             res.releaseUrl,
-            en ? L"Update Now" : L"\u7ACB\u5373\u66F4\u65B0",
-            en ? L"Download Page" : L"\u6253\u5F00\u4E0B\u8F7D\u9875",
-            en ? L"Later" : L"\u6682\u4E0D\u66F4\u65B0");
+            en ? L"Update Now" : L"Update Now",
+            en ? L"Download Page" : L"Download Page",
+            en ? L"Later" : L"Later");
     } else if (res.manual) {
         if (res.ok) {
-            std::wstring title = en ? L"KuroCat Check for Updates" : L"KuroCat \u68C0\u67E5\u66F4\u65B0";
-            std::wstring heading = en ? L"You are up to date" : L"\u5DF2\u662F\u6700\u65B0\u7248\u672C";
+            std::wstring title = en ? L"KuroCat Check for Updates" : L"KuroCat Check for Updates";
+            std::wstring heading = en ? L"You are up to date" : L"You are up to date";
             std::wstring body = en
                 ? (L"Current version v" + std::wstring(APP_VERSION) + L" is already the latest version.")
-                : (L"\u5F53\u524D\u7248\u672C v" + std::wstring(APP_VERSION) + L" \u5DF2\u662F\u6700\u65B0\u7248\u672C\u3002");
+                : (L"Current version v" + std::wstring(APP_VERSION) + L" is the latest version.");
             showUpdateResultWindow(
                 app, UpdateDialogKind::UpToDate, title, heading, body, false, true,
                 UPDATE_PAGE_URL,
-                en ? L"OK" : L"\u597D", L"", L"");
+                en ? L"OK" : L"OK", L"", L"");
         } else {
-            std::wstring title = en ? L"KuroCat Check for Updates" : L"KuroCat \u68C0\u67E5\u66F4\u65B0";
-            std::wstring heading = en ? L"Unable to check for updates" : L"\u65E0\u6CD5\u8FDE\u63A5\u5230\u66F4\u65B0\u670D\u52A1\u5668";
+            std::wstring title = en ? L"KuroCat Check for Updates" : L"KuroCat Check for Updates";
+            std::wstring heading = en ? L"Unable to check for updates" : L"Unable to check for updates";
             std::wstring body = en
                 ? L"Could not reach the update server. Please check your network connection and try again later."
-                : L"\u65E0\u6CD5\u8FDE\u63A5\u5230\u66F4\u65B0\u670D\u52A1\u5668\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u68C0\u67E5\u7F51\u7EDC\u3002";
+                : L"Could not reach the update server. Please check your network connection and try again later.";
             showUpdateResultWindow(
                 app, UpdateDialogKind::CheckFailed, title, heading, body, true, true,
                 UPDATE_PAGE_URL,
-                en ? L"OK" : L"\u597D",
-                en ? L"Download Page" : L"\u6253\u5F00\u4E0B\u8F7D\u9875",
+                en ? L"OK" : L"OK",
+                en ? L"Download Page" : L"Download Page",
                 L"");
         }
     }
 }
 
-void handleUpdateDownloadResult(AppState& app, const UpdateDownloadResult& res) {
-    bool launched = false;
-    if (res.ok && !res.newExePath.empty() && !res.targetExePath.empty()) {
-        std::wstring args = L"--apply-update " + std::to_wstring(GetCurrentProcessId())
-                          + L" \"" + res.targetExePath + L"\"";
-        launched = launchProcessArgs(res.newExePath, args);
-    }
-    if (launched) {
-        PostQuitMessage(0);
-        return;
-    }
-    bool en = app.settings.isEnglish;
-    std::wstring url = !app.availableUpdateUrl.empty() ? app.availableUpdateUrl : UPDATE_PAGE_URL;
-    std::wstring title = en ? L"KuroCat Auto Update" : L"KuroCat \u81EA\u52A8\u66F4\u65B0";
-    std::wstring heading = en ? L"Automatic update failed" : L"\u81EA\u52A8\u4E0B\u8F7D\u6216\u66FF\u6362\u5B89\u88C5\u5305\u5931\u8D25";
-    std::wstring body = en
-        ? L"Failed to download or replace the executable. Would you like to open the download page to download manually?"
-        : L"\u81EA\u52A8\u4E0B\u8F7D\u6216\u66FF\u6362\u5B89\u88C5\u5305\u5931\u8D25\uFF0C\u662F\u5426\u6253\u5F00\u4E0B\u8F7D\u9875\u624B\u52A8\u4E0B\u8F7D\uFF1F";
-    showUpdateResultWindow(
-        app, UpdateDialogKind::DownloadFailed, title, heading, body, true, true,
-        url,
-        en ? L"Open Download Page" : L"\u6253\u5F00\u4E0B\u8F7D\u9875",
-        L"",
-        en ? L"Cancel" : L"\u53D6\u6D88");
+void handleUpdateDownloadResult(AppState&, const UpdateDownloadResult&) {}
+
+void refreshCountryCombo(AppState& app) {
+    HWND cb = app.settingsWnd ? GetDlgItem(app.settingsWnd, settings_ui::ID_COUNTRY_COMBO) : nullptr;
+    if (!cb) return;
+    const auto& list = outfits::countries();
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)(std::wstring(L"Automatic (") + list[outfits::detectCountry()].name + L")").c_str());
+    for (const auto& c : list) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)c.name);
+    int i = app.settings.country ? outfits::findCountry(app.settings.country) : -1;
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)(i + 1), 0);
+}
+
+void refreshOutfitCombo(AppState& app) {
+    if (!app.settingsWnd) return;
+    HWND cb = GetDlgItem(app.settingsWnd, settings_ui::ID_OUTFIT_COMBO);
+    if (!cb) return;
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i <= outfits::Count; ++i) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)outfitChoiceLabel(i).c_str());
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)std::clamp(app.settings.outfit, 0, (int)outfits::Count), 0);
 }
 
 void showContextMenu(AppState& app, POINT screenPt) {
@@ -3195,13 +3011,13 @@ void showContextMenu(AppState& app, POINT screenPt) {
 
     // Status & live stats header
     std::wstring statusStr = app.input.isRawInputRegistered
-        ? tr(L"\u25CF \u786C\u4EF6\u7EA7\u5168\u72B6\u6001\u76D1\u542C\u4E2D (Raw Input)",
+        ? tr(L"\u25CF Hardware Input Active (Raw Input)",
              L"\u25CF Hardware Input Active (Raw Input)")
-        : tr(L"\u26A0 Raw Input \u672A\u542F\u52A8", L"\u26A0 Raw Input Inactive");
+        : tr(L"\u26A0 Raw Input Inactive", L"\u26A0 Raw Input Inactive");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusStr.c_str());
     if (!app.isElevated && app.lastBlockedForegroundTime > 0.0 && nowSeconds() - app.lastBlockedForegroundTime < 600.0) {
         AppendMenuW(menu, MF_STRING, CMD_RELAUNCH_ADMIN,
-            tr(L"\u26A0 \u68C0\u6D4B\u5230\u7BA1\u7406\u5458\u7A97\u53E3\u62E6\u622A\u952E\u76D8\uFF0C\u70B9\u6B64\u7BA1\u7406\u5458\u91CD\u542F",
+            tr(L"\u26A0 Admin app blocked keys — Restart as Administrator",
                L"\u26A0 Admin app blocked keys — Restart as Administrator"));
     }
 
@@ -3209,25 +3025,25 @@ void showContextMenu(AppState& app, POINT screenPt) {
         ? (L"Today " + std::to_wstring(app.input.totalKeystrokesToday)
             + L"  \u00B7  KPM " + std::to_wstring(app.input.currentKPM())
             + L"  \u00B7  Pets " + std::to_wstring(app.physics.totalPetSessions))
-        : (L"\u4ECA\u65E5\u51FB\u952E " + std::to_wstring(app.input.totalKeystrokesToday)
+        : (L"Today " + std::to_wstring(app.input.totalKeystrokesToday)
             + L"  \u00B7  KPM " + std::to_wstring(app.input.currentKPM())
-            + L"  \u00B7  \u6478\u732B " + std::to_wstring(app.physics.totalPetSessions) + L" \u6B21");
+            + L"  ·  Pets " + std::to_wstring(app.physics.totalPetSessions) + L"");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, stats.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     // Essential quick actions
-    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE, app.isVisible ? tr(L"\u9690\u85CF\u684C\u5BA0", L"Hide Pet") : tr(L"\u663E\u793A\u684C\u5BA0", L"Show Pet"));
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE, app.isVisible ? tr(L"Hide Pet", L"Hide Pet") : tr(L"Show Pet", L"Show Pet"));
 
     // Quick Cat Skin switcher
     HMENU coatMenu = CreatePopupMenu();
     bool customActive = app.skins.find(app.settings.customSkin) != nullptr;
     auto coatCheck = [&](CatCoatTheme c) -> UINT { return !customActive && app.settings.coatTheme == c ? MF_CHECKED : 0; };
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::ClassicBlack), CMD_COAT_BLACK, tr(L"\u7ECF\u5178\u5C0F\u9ED1\u732B (\u539F\u7248)", L"Classic Black Cat"));
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Siamese), CMD_COAT_SIAMESE, tr(L"\u6316\u7164\u66B9\u7F57\u732B", L"Siamese Cat"));
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Shorthair), CMD_COAT_SHORTHAIR, tr(L"\u7F8E\u77ED\uFF08\u94F6\u864E\u6591\u52A0\u767D\uFF09", L"Silver Tabby Shorthair"));
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::OrangeWhite), CMD_COAT_ORANGE_WHITE, tr(L"\u6A58\u767D\u732B", L"Orange & White Cat"));
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Dazed), CMD_COAT_DAZED, tr(L"\u5446\u732B", L"Dazed Cat"));
-    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Tabby), CMD_COAT_TABBY, tr(L"\u72F8\u82B1\u732B", L"Tabby Cat"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::ClassicBlack), CMD_COAT_BLACK, tr(L"Classic Black Cat", L"Classic Black Cat"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Siamese), CMD_COAT_SIAMESE, tr(L"Siamese Cat", L"Siamese Cat"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Shorthair), CMD_COAT_SHORTHAIR, tr(L"Silver Tabby Shorthair", L"Silver Tabby Shorthair"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::OrangeWhite), CMD_COAT_ORANGE_WHITE, tr(L"Orange && White Cat", L"Orange && White Cat"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Dazed), CMD_COAT_DAZED, tr(L"Dazed Cat", L"Dazed Cat"));
+    AppendMenuW(coatMenu, MF_STRING | coatCheck(CatCoatTheme::Tabby), CMD_COAT_TABBY, tr(L"Tabby Cat", L"Tabby Cat"));
     size_t listed = std::min<size_t>(app.skins.skins.size(), CMD_SKIN_RANGE);
     if (listed) AppendMenuW(coatMenu, MF_SEPARATOR, 0, nullptr);
     for (size_t i = 0; i < listed; ++i) {
@@ -3244,45 +3060,41 @@ void showContextMenu(AppState& app, POINT screenPt) {
             AppendMenuW(renameMenu, MF_STRING, CMD_SKIN_RENAME_BASE + (UINT)i, (L"\u270F " + label).c_str());
             AppendMenuW(deleteMenu, MF_STRING, CMD_SKIN_DELETE_BASE + (UINT)i, (L"\U0001F5D1 " + label).c_str());
         }
-        AppendMenuW(coatMenu, MF_POPUP, (UINT_PTR)renameMenu, tr(L"\u270F \u91CD\u547D\u540D\u76AE\u80A4\u2026", L"\u270F Rename Skin..."));
-        AppendMenuW(coatMenu, MF_POPUP, (UINT_PTR)deleteMenu, tr(L"\U0001F5D1 \u5220\u9664\u5DF2\u5BFC\u5165\u76AE\u80A4\u2026", L"\U0001F5D1 Delete Imported Skin..."));
-        AppendMenuW(coatMenu, MF_STRING, CMD_BATCH_DELETE_SKINS, tr(L"\U0001F4E6 \u6279\u91CF\u5220\u9664\u76AE\u80A4\u2026", L"\U0001F4E6 Batch Delete Skins..."));
+        AppendMenuW(coatMenu, MF_POPUP, (UINT_PTR)renameMenu, tr(L"\u270F Rename Skin...", L"\u270F Rename Skin..."));
+        AppendMenuW(coatMenu, MF_POPUP, (UINT_PTR)deleteMenu, tr(L"\U0001F5D1 Delete Imported Skin...", L"\U0001F5D1 Delete Imported Skin..."));
+        AppendMenuW(coatMenu, MF_STRING, CMD_BATCH_DELETE_SKINS, tr(L"\U0001F4E6 Batch Delete Skins...", L"\U0001F4E6 Batch Delete Skins..."));
     }
     AppendMenuW(coatMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(coatMenu, MF_STRING, CMD_IMPORT_SKIN, tr(L"\u5BFC\u5165\u76AE\u80A4 / \u6362\u88C5\u95F4\u2026", L"Import Skin / Wardrobe..."));
-    AppendMenuW(coatMenu, MF_STRING, CMD_OPEN_WORKSHOP, tr(L"\u6253\u5F00\u76AE\u80A4\u5DE5\u574A\u2026", L"Open Skin Workshop..."));
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)coatMenu, tr(L"\u732B\u54AA\u76AE\u80A4 \U0001F431", L"Cat Skin \U0001F431"));
+    AppendMenuW(coatMenu, MF_STRING, CMD_IMPORT_SKIN, tr(L"Import Skin / Wardrobe...", L"Import Skin / Wardrobe..."));
+    AppendMenuW(coatMenu, MF_STRING, CMD_OPEN_WORKSHOP, tr(L"Open Skin Workshop...", L"Open Skin Workshop..."));
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)coatMenu, tr(L"Cat Skin \U0001F431", L"Cat Skin \U0001F431"));
+
+    HMENU outfitMenu = CreatePopupMenu();
+    for (int i = 0; i <= outfits::Count; ++i) {
+        std::wstring label = outfitChoiceLabel(i);
+        for (size_t k = 0; (k = label.find(L'&', k)) != std::wstring::npos; k += 2) label.insert(k, 1, L'&');
+        AppendMenuW(outfitMenu, MF_STRING | (app.settings.outfit == i ? MF_CHECKED : 0), CMD_OUTFIT_BASE + i, label.c_str());
+        if (i == 1) AppendMenuW(outfitMenu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)outfitMenu, L"Outfit \U0001F385");
 
     // Skin Workshop (Create custom skins) right on the top-level menu
     AppendMenuW(menu, MF_STRING, CMD_OPEN_WORKSHOP,
-        tr(L"\U0001F3A8 \u76AE\u80A4\u5DE5\u574A\uFF08\u5236\u4F5C\u76AE\u80A4\uFF09\u2026",
+        tr(L"\U0001F3A8 Skin Workshop (Create Skins)...",
            L"\U0001F3A8 Skin Workshop (Create Skins)..."));
 
     AppendMenuW(menu, MF_STRING, CMD_OPEN_WEBSITE,
-        tr(L"\U0001F310 \u8F6F\u4EF6\u5B98\u7F51 (kurocat.cc)",
+        tr(L"\U0001F310 Website (kurocat.cc)",
            L"\U0001F310 Website (kurocat.cc)"));
 
     AppendMenuW(menu, MF_STRING | (app.settings.levelKeyboard ? MF_CHECKED : 0), CMD_TOGGLE_LEVEL_KEYBOARD,
-        tr(L"\u952E\u76D8\u6C34\u5E73\u6446\u653E", L"Level Keyboard"));
+        tr(L"Level Keyboard", L"Level Keyboard"));
 
     // Unified Settings window
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, tr(L"\u2699\uFE0F \u8BBE\u7F6E\u2026", L"\u2699\uFE0F Settings..."));
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, tr(L"\u2699\uFE0F Settings...", L"\u2699\uFE0F Settings..."));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    if (!app.availableUpdateVersion.empty()) {
-        std::wstring upTxt = app.isUpdating
-            ? (std::wstring(tr(L"\u23F3 \u6B63\u5728\u4E0B\u8F7D\u66F4\u65B0 ", L"\u23F3 Downloading update ")) + app.availableUpdateVersion + L"...")
-            : (std::wstring(tr(L"\U0001F195 \u53D1\u73B0\u65B0\u7248\u672C ", L"\U0001F195 Update Available ")) + app.availableUpdateVersion);
-        AppendMenuW(menu, MF_STRING | (app.isUpdating ? MF_GRAYED : 0), CMD_OPEN_UPDATE, upTxt.c_str());
-    } else if (app.isManualUpdateCheck) {
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_CHECK_UPDATE,
-            tr(L"\u23F3 \u6B63\u5728\u68C0\u67E5\u66F4\u65B0...", L"\u23F3 Checking for Updates..."));
-    } else {
-        std::wstring chkTxt = std::wstring(tr(L"\u68C0\u67E5\u66F4\u65B0 (\u5F53\u524D v", L"Check for Updates (v")) + APP_VERSION + L")";
-        AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, chkTxt.c_str());
-    }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, CMD_QUIT, tr(L"\u9000\u51FA KuroCat", L"Quit KuroCat"));
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, tr(L"Quit KuroCat", L"Quit KuroCat"));
 
     HWND menuOwner = app.menuOwnerHwnd ? app.menuOwnerHwnd : app.hwnd;
     app.inContextMenu = true;
@@ -3317,8 +3129,8 @@ void showContextMenu(AppState& app, POINT screenPt) {
             app.settings.saveToRegistry();
             if (app.settings.fullClickThrough) {
                 showTrayBalloon(app,
-                    L"KuroCat \u5DF2\u5F00\u542F\u5B8C\u5168\u9F20\u6807\u7A7F\u900F",
-                    L"\u53D6\u6D88\u65B9\u5F0F\uFF1A\u6309 Ctrl+Alt+Shift+P\uFF0C\u6216\u6309\u4F4F Alt \u952E\u53F3\u952E\u5C0F\u732B\uFF0C\u6216\u70B9\u53F3\u4E0B\u89D2\u6258\u76D8\u5C0F\u732B\u56FE\u6807\uFF0C\u6216\u518D\u6B21\u53CC\u51FB KuroCat.exe");
+                    L"KuroCat: full click-through is ON",
+                    L"To turn it off: press Ctrl+Alt+Shift+P, hold Alt and right-click the cat, click the tray icon, or run KuroCat.exe again");
             }
             break;
         case CMD_TOGGLE_TOPMOST:
@@ -3399,7 +3211,7 @@ void showContextMenu(AppState& app, POINT screenPt) {
             app.settings.isEditMode = !app.settings.isEditMode;
             break;
         case CMD_LANG_ZH:
-            app.settings.isEnglish = false;
+            app.settings.isEnglish = true;
             app.settings.saveToRegistry();
             break;
         case CMD_LANG_EN:
@@ -3544,6 +3356,13 @@ void showContextMenu(AppState& app, POINT screenPt) {
             quitApp(app);
             break;
         default:
+            if (cmd >= CMD_OUTFIT_BASE && cmd <= CMD_OUTFIT_BASE + outfits::Count) {
+                app.settings.outfit = (int)(cmd - CMD_OUTFIT_BASE);
+                app.settings.saveToRegistry();
+                applyOutfit(app);
+                refreshOutfitCombo(app);
+                break;
+            }
             if (cmd >= CMD_SKIN_SELECT_BASE && cmd < CMD_SKIN_SELECT_BASE + CMD_SKIN_RANGE && cmd - CMD_SKIN_SELECT_BASE < app.skins.skins.size()) {
                 app.settings.overrideSkinIris = false;
                 app.settings.customSkin = app.skins.skins[cmd - CMD_SKIN_SELECT_BASE].id;
@@ -3667,11 +3486,7 @@ void tickAndRender(AppState& app) {
                             app.physics.registerPetStroke(cp, d, true, app.settings);
                             if (app.physics.totalPetSessions != app.lastSavedPetSessions) {
                                 app.lastSavedPetSessions = app.physics.totalPetSessions;
-                                app.audioThreadStop.store(true, std::memory_order_relaxed);
-    app.audioThreadCv.notify_all();
-    if (app.audioThread.joinable()) app.audioThread.join();
-
-    CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
+                                CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
                             }
                         }
                     }
@@ -3730,6 +3545,7 @@ void tickAndRender(AppState& app) {
     curPose.showKeyOverlay = app.settings.showKeyBadges;
     curPose.showStats = app.settings.showMouseBadges;
     curPose.isEnglish = app.settings.isEnglish;
+    curPose.outfit = app.settings.activeOutfit;
     curPose.isMusicPlaying = app.physics.isMusicPlaying;
     curPose.foregroundBlocksKeys = app.foregroundBlocksKeys;
     curPose.leftMouseDown = app.input.leftMouseDown;
@@ -4163,12 +3979,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->settings.saveToRegistry();
                 if (app->settings.fullClickThrough) {
                     showTrayBalloon(*app,
-                        L"KuroCat \u5DF2\u5F00\u542F\u5B8C\u5168\u9F20\u6807\u7A7F\u900F",
-                        L"\u518D\u6B21\u6309 Ctrl+Alt+Shift+P \u6216\u6309\u4F4F Alt \u53F3\u952E\u5C0F\u732B\u5373\u53EF\u53D6\u6D88");
+                        L"KuroCat: full click-through is ON",
+                        L"Press Ctrl+Alt+Shift+P again, or hold Alt and right-click the cat, to turn it off");
                 } else {
                     showTrayBalloon(*app,
-                        L"KuroCat \u5DF2\u53D6\u6D88\u5B8C\u5168\u9F20\u6807\u7A7F\u900F",
-                        L"\u73B0\u5728\u53EF\u4EE5\u6B63\u5E38\u62D6\u52A8\u3001\u6478\u5934\u548C\u53F3\u952E\u6253\u5F00\u83DC\u5355\u4E86");
+                        L"KuroCat: full click-through is OFF",
+                        L"You can drag, pet and right-click the cat again");
                 }
             }
             return 0;
@@ -4331,93 +4147,12 @@ bool shutDownRunningInstance(HWND owner, DWORD timeoutMs) {
     return gone;
 }
 
-/// Native Win32 self-update handler (no .bat scripts or hidden cmd.exe).
-/// Returns true if this process was invoked solely to apply an update and should now exit.
-bool handleNativeSelfUpdateIfRequested() {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return false;
-
-    DWORD oldPid = 0;
-    std::wstring targetPath;
-    std::wstring cleanupPath;
-    for (int i = 1; i < argc; ++i) {
-        if (_wcsicmp(argv[i], L"--apply-update") == 0 && i + 2 < argc) {
-            oldPid = (DWORD)wcstoul(argv[i + 1], nullptr, 10);
-            targetPath = argv[i + 2];
-            i += 2;
-        } else if (_wcsicmp(argv[i], L"--cleanup-update") == 0 && i + 1 < argc) {
-            cleanupPath = argv[i + 1];
-            i += 1;
-        }
-    }
-    LocalFree(argv);
-
-    if (!cleanupPath.empty()) {
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            if (DeleteFileW(cleanupPath.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
-            Sleep(150);
-        }
-    }
-
-    if (targetPath.empty()) return false;
-
-    if (oldPid != 0 && oldPid != GetCurrentProcessId()) {
-        HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, oldPid);
-        if (hOld) {
-            WaitForSingleObject(hOld, 12000);
-            CloseHandle(hOld);
-        }
-    }
-
-    wchar_t myPath[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, myPath, MAX_PATH);
-    std::wstring myPathStr(myPath);
-
-    std::wstring launchPath = targetPath;
-    bool copied = false;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (CopyFileW(myPathStr.c_str(), targetPath.c_str(), FALSE)) {
-            copied = true;
-            break;
-        }
-        Sleep(250);
-    }
-
-    // Per-user fallback folder if the original directory is read-only or locked
-    if (!copied) {
-        wchar_t localAppData[MAX_PATH] = {};
-        GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
-        if (localAppData[0]) {
-            std::wstring fbDir = std::wstring(localAppData) + L"\\Programs";
-            CreateDirectoryW(fbDir.c_str(), nullptr);
-            fbDir += L"\\KuroCat";
-            CreateDirectoryW(fbDir.c_str(), nullptr);
-            std::wstring fbExe = fbDir + L"\\KuroCat.exe";
-            if (CopyFileW(myPathStr.c_str(), fbExe.c_str(), FALSE)) {
-                launchPath = fbExe;
-                copied = true;
-            }
-        }
-    }
-
-    if (copied) {
-        launchProcessArgs(launchPath, L"--takeover --cleanup-update \"" + myPathStr + L"\"");
-        return true;
-    }
-    // If both copies failed, simply continue running from the downloaded exe itself
-    return false;
-}
-
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // Enable best available DPI awareness (Per-Monitor V2 on Win10/11, Per-Monitor on Win8.1, System DPI on Win7)
     enableBestDpiAwareness();
 
-    if (handleNativeSelfUpdateIfRequested()) {
-        return 0;
-    }
 
     const int myVersion = versionToNumber(APP_VERSION);
     const bool forceTakeover = commandLineHasFlag(L"--takeover");   // admin relaunch
@@ -4456,6 +4191,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     AppState app;
     g_app = &app;
     app.settings.loadFromRegistry();
+    outfits::useCountry(app.settings.country);
+    app.settings.activeOutfit = outfits::resolve(app.settings.outfit);
     SkinLibrary::customDir() = utf8ToWide(app.settings.customSkinsDir);
     KeyboardLayout::levelKeyboard() = app.settings.levelKeyboard;
     CatSettings::loadStatsFromRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
@@ -4469,11 +4206,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (app.settings.runAsAdmin && !app.isElevated && !noElevate) {
         if (hMutex) { CloseHandle(hMutex); hMutex = nullptr; }
         if (relaunchSelfElevated(L"--takeover --no-elevate")) {
-            app.audioThreadStop.store(true, std::memory_order_relaxed);
-    app.audioThreadCv.notify_all();
-    if (app.audioThread.joinable()) app.audioThread.join();
-
-    CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
+            CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
     g_app = nullptr;
             return 0;
         }
@@ -4498,17 +4231,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (today != app.statsDay) {
             app.statsDay = today;
             app.input.totalKeystrokesToday = 1;
-            app.audioThreadStop.store(true, std::memory_order_relaxed);
-    app.audioThreadCv.notify_all();
-    if (app.audioThread.joinable()) app.audioThread.join();
-
-    CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
+            CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
         } else if (app.input.totalKeystrokesToday % 10 == 0) {
-            app.audioThreadStop.store(true, std::memory_order_relaxed);
-    app.audioThreadCv.notify_all();
-    if (app.audioThread.joinable()) app.audioThread.join();
-
-    CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
+            CatSettings::saveStatsToRegistry(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
         }
         app.physics.triggerKeyDown(k, app.settings, activeSkin(app).typingStyle == SkinTypingStyle::Douni, &app.input.activeKeys);
     };

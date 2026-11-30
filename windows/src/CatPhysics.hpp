@@ -54,7 +54,10 @@ struct CatSettings {
     bool whiteOutline = true;
     bool enableAnger = true;
     bool enableDragAnimation = true;
-    bool isEnglish = false;
+    bool isEnglish = true;
+    int outfit = 0;        // saved choice: 0 = automatic (by date), 1 = none, 2.. = outfits::Id + 1
+    int country = 0;       // holiday calendar: 0 = follow the Windows region, otherwise two ISO letters packed as (a << 8) | b
+    int activeOutfit = 0;  // runtime only: the outfits::Id being worn right now
     bool isEditMode = false; // runtime-only interactive resize & rotate box
     bool petInteraction = true;
     bool fullClickThrough = false;
@@ -104,7 +107,9 @@ struct CatSettings {
         whiteOutline     = readDword(L"WhiteOutline", 1) != 0;
         enableAnger      = readDword(L"EnableAnger", 1) != 0;
         enableDragAnimation = readDword(L"EnableDragAnimation", 1) != 0;
-        isEnglish        = readDword(L"LanguageEnglish", 0) != 0;
+        isEnglish        = true;
+        outfit           = std::clamp((int)readDword(L"Outfit", 0), 0, 255);
+        country          = (int)(readDword(L"Country", 0) & 0xFFFF);
         petInteraction   = readDword(L"PetInteraction", 1) != 0;
         fullClickThrough = readDword(L"FullClickThrough", 0) != 0;
         alwaysOnTop      = readDword(L"AlwaysOnTop", 1) != 0;
@@ -185,6 +190,8 @@ struct CatSettings {
         writeDword(L"EnableAnger", enableAnger ? 1 : 0);
         writeDword(L"EnableDragAnimation", enableDragAnimation ? 1 : 0);
         writeDword(L"LanguageEnglish", isEnglish ? 1 : 0);
+        writeDword(L"Outfit", (DWORD)outfit);
+        writeDword(L"Country", (DWORD)country);
         writeDword(L"PetInteraction", petInteraction ? 1 : 0);
         writeDword(L"FullClickThrough", fullClickThrough ? 1 : 0);
         writeDword(L"AlwaysOnTop", alwaysOnTop ? 1 : 0);
@@ -585,7 +592,7 @@ public:
             if (settings.showMouseBadges) {
                 std::wstring lbl = settings.isEnglish
                     ? (button == 0 ? L"LMB" : (button == 1 ? L"RMB" : L"MMB"))
-                    : ((button == 0) ? L"\u5DE6\u952E" : (button == 1 ? L"\u53F3\u952E" : L"\u4E2D\u952E"));
+                    : ((button == 0) ? L"LMB" : (button == 1 ? L"RMB" : L"MMB"));
                 Pt pt = { MouseBaseCenter.x + mouseOffset.point().x, MouseBaseCenter.y + mouseOffset.point().y - 6.0f };
                 spawnFloatingKeycap(lbl, pt, now);
             }
