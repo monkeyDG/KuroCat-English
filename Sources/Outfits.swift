@@ -46,3 +46,11 @@ enum Outfits {
         set { CatSettings.shared.country = newValue <= 0 ? 0 : Int(kuro_country_code(Int32(newValue - 1))) }
     }
 }
+
+/// Reads files from disk only. The usual Foundation readers are avoided because they also download web addresses.
+enum LocalFile {
+    static func read(_ url: URL) -> Data? { url.isFileURL ? FileManager.default.contents(atPath: url.path) : nil }
+    static func plist(_ url: URL) -> [String: Any]? {
+        read(url).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
+    }
+}

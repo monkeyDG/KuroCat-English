@@ -152,6 +152,24 @@ check(texts.contains("Country") && texts.contains("Automatic (" + String(cString
 check(!texts.contains(where: hasChinese), "no Chinese text in the menu or settings")
 check(!hasChinese(InputEngine.shared.status.rawValue), "no Chinese in the status text")
 
+// 6. Reading skins never goes to the web. check-skins.sh runs a web server on this port and counts the requests.
+func requests() -> Int { (try? String(contentsOf: out.appendingPathComponent("web.log"), encoding: .utf8))?.components(separatedBy: "GET /").count ?? 1 }
+let before = requests()
+for name in ["a.kurocat", "a.kurokb", "a.json"] {
+    let web = URL(string: "http://127.0.0.1:8764/" + name)!
+    _ = try? SkinLibrary.shared.importFile(web)
+    _ = try? KeyboardSkinLibrary.shared.importFile(web)
+    _ = try? SkinSpec.load(contentsOf: web)
+    _ = try? KeyboardSkinSpec.load(contentsOf: web)
+    _ = KeyboardSkinSpec.looksLikeKeyboardJSON(web)
+    delegate.application(app, open: [web])
+}
+Thread.sleep(forTimeInterval: 1)
+check(requests() == before, "web links are never downloaded")
+_ = try? Data(contentsOf: URL(string: "http://127.0.0.1:8764/control")!)
+Thread.sleep(forTimeInterval: 1)
+check(requests() == before + 1, "the test server does notice a download")
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)
 

@@ -1755,7 +1755,7 @@ struct SkinSpec {
     static func load(contentsOf url: URL) throws -> SkinSpec {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         if let size = attrs?[.size] as? NSNumber, size.intValue > maxFileBytes { throw SkinError(message: "Skin files can be at most 2 MB") }
-        guard let data = try? Data(contentsOf: url) else { throw SkinError(message: "Could not open this file") }
+        guard let data = LocalFile.read(url) else { throw SkinError(message: "Could not open this file") }
         return try parse(data)
     }
 
@@ -2101,7 +2101,7 @@ final class SkinLibrary {
     func importFile(_ url: URL) throws -> String {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         if let size = attrs?[.size] as? NSNumber, size.intValue > SkinSpec.maxFileBytes { throw SkinError(message: "Skin files can be at most 2 MB") }
-        guard let data = try? Data(contentsOf: url) else { throw SkinError(message: "Could not open this file") }
+        guard let data = LocalFile.read(url) else { throw SkinError(message: "Could not open this file") }
         let spec = try SkinSpec.parse(data)
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
@@ -2162,7 +2162,7 @@ final class SkinLibrary {
         if cleaned.isEmpty { throw SkinError(message: "The skin name cannot be empty") }
 
         let oldURL = Self.directory.appendingPathComponent("\(id).kurocat")
-        guard let data = try? Data(contentsOf: oldURL) else {
+        guard let data = LocalFile.read(oldURL) else {
             throw SkinError(message: "The original skin file is missing")
         }
         guard var obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
@@ -2257,7 +2257,7 @@ struct KeyboardSkinSpec: Equatable {
         if let size = attrs?[.size] as? NSNumber, size.intValue > maxFileBytes {
             throw SkinError(message: "Keyboard skin files can be at most 256 KB")
         }
-        guard let data = try? Data(contentsOf: url) else { throw SkinError(message: "Could not open this keyboard skin file") }
+        guard let data = LocalFile.read(url) else { throw SkinError(message: "Could not open this keyboard skin file") }
         return try parse(data)
     }
 
@@ -2334,7 +2334,7 @@ struct KeyboardSkinSpec: Equatable {
         let ext = url.pathExtension.lowercased()
         if ext == "kurokb" { return true }
         guard ext == "json",
-              let data = try? Data(contentsOf: url),
+              let data = LocalFile.read(url),
               data.count <= maxFileBytes,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               obj["colors"] is [String: Any] else { return false }
@@ -2373,7 +2373,7 @@ final class KeyboardSkinLibrary {
         if let size = attrs?[.size] as? NSNumber, size.intValue > KeyboardSkinSpec.maxFileBytes {
             throw SkinError(message: "Keyboard skin files can be at most 256 KB")
         }
-        guard let data = try? Data(contentsOf: url) else { throw SkinError(message: "Could not open this file") }
+        guard let data = LocalFile.read(url) else { throw SkinError(message: "Could not open this file") }
         let spec = try KeyboardSkinSpec.parse(data)
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)

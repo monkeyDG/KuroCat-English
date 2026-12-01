@@ -2,7 +2,7 @@
 # Source guard (the build server runs this file by name): no networking, no launching other programs, no Chinese text.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-if grep -nE 'URLSession|URLRequest|NSURLConnection|NWConnection|CFSocket|Process\(\)|NSTask|NSAppleScript|osascript|WKWebView' "$ROOT"/Sources/*.swift "$ROOT"/macos/*.cpp; then
+if grep -nE 'URLSession|URLRequest|NSURLConnection|NWConnection|CFSocket|Process\(\)|NSTask|NSAppleScript|osascript|WKWebView|(Data|String|NSData|NSString|NSDictionary|NSArray|NSImage|NSSound|XMLParser|InputStream)\((contentsOf|byReferencing|url):|CGDataProvider\(url|CGImageSourceCreateWithURL' "$ROOT"/Sources/*.swift "$ROOT"/macos/*.cpp; then
     echo "FAIL networking or process launching in the source"; exit 1
 fi
 python3 - "$ROOT" <<'PY'

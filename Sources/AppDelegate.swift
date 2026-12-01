@@ -169,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Reads CFBundleShortVersionString straight from disk (Bundle(url:) may return cached info).
     private static func shortVersion(ofAppAt url: URL) -> String? {
         let plistURL = url.appendingPathComponent("Contents/Info.plist")
-        guard let dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else { return nil }
+        guard let dict = LocalFile.plist(plistURL) else { return nil }
         return dict["CFBundleShortVersionString"] as? String
     }
 
@@ -1053,7 +1053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let websiteURLString = "https://kurocat.cc"
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
+        for url in urls where url.isFileURL {
             importDroppedFile(from: url)
         }
     }
